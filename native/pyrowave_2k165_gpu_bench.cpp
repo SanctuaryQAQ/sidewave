@@ -774,6 +774,18 @@ int wmain(int argc, wchar_t **argv)
  RECT frameDamage{};bool frameDamageValid=false,damageUnknown=true;
  RECT damageHistory[2]{};bool damageHistoryValid[2]{};
  RECT lastPointer{};bool lastPointerValid=false;
+ // Encoded keep-alive of an unchanged desktop. Re-encoding it every frame
+ // blocks this thread on the GPU readback (several ms behind a game), during
+ // which a real desktop update cannot be captured. Valid until the next
+ // successful capture changes the snapshot.
+ std::vector<uint8_t> keepAliveBytes;std::vector<pyrowave_packet> keepAlivePackets;VkRect2D keepAliveCrop{};bool keepAliveCached=false;
+ uint64_t keepAliveReused=0,pointerOnlyUpdates=0;
+ // A lost partial frame can only leave stale pixels inside its own damage, so
+ // the once-a-second repair resends the union of the damage since the last
+ // repair instead of the whole output. A full frame occupies the link for a
+ // whole frame time and delays every update behind it; it remains as a slower
+ // backstop for a receiver that lost its canvas.
+ RECT refreshRegion{};bool refreshRegionValid=false;uint64_t refreshSinceFrame=0,repairFrames=0;
  uint64_t lastFullFrame=0,lastSenderDrops=0;
  // Kind of the last two published frames, newest first, and whether the
  // previous encode already observed a send-mailbox drop.
@@ -915,6 +927,10 @@ int wmain(int argc, wchar_t **argv)
    length-=2;
    length+=std::snprintf(json+length,sizeof(json)-length,",\"client_cursor\":%s,\"cursor_positions_sent_total\":%llu,\"cursor_shapes_sent_total\":%llu,\"cursor_send_errors_total\":%llu,\"cursor_shape_queries\":%u,\"cursor_last_shape_hr\":%u,\"cursor_last_shape_size\":%u}\n",remoteCursor?"true":"false",(unsigned long long)(remoteCursor?remoteCursor->Positions():0),(unsigned long long)(remoteCursor?remoteCursor->Shapes():0),(unsigned long long)(remoteCursor?remoteCursor->Errors():0),remoteCursor?remoteCursor->shapeQueries.load():0u,remoteCursor?remoteCursor->lastShapeResult.load():0u,remoteCursor?remoteCursor->lastShapeSize.load():0u);
   }
+  if(length>1&&length<int(sizeof(json))){
+   length-=2;
+   length+=std::snprintf(json+length,sizeof(json)-length,",\"keepalive_reused_total\":%llu,\"pointer_only_updates_total\":%llu,\"repair_frames_total\":%llu}\n",(unsigned long long)keepAliveReused,(unsigned long long)pointerOnlyUpdates,(unsigned long long)repairFrames);
+  }
   livePartialArea.clear();liveDamageArea.clear();
 		if(length>0&&length<int(sizeof(json)))liveStatsWriter.Publish(json,size_t(length));
   liveEncodedBytes.clear();
@@ -989,7 +1005,17 @@ int wmain(int argc, wchar_t **argv)
 			UINT acquireTimeout=constantFrameRate?1:20;
    // Round up: a repeat must never pre-empt an update due at the deadline.
    if(updateDriven)acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
-			const HRESULT acquireResult = duplication->AcquireNextFrame(acquireTimeout, &captureInfo, &desktopResource);
+			HRESULT acquireResult = duplication->AcquireNextFrame(acquireTimeout, &captureInfo, &desktopResource);
+   // With a client-drawn pointer a pointer-only update changes no pixel of
+   // the video. Consume it here and keep waiting: sent as a frame it would
+   // take a frame slot and hold the next desktop update back by the capture
+   // spacing below.
+   while(updateDriven&&remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&!captureInfo.AccumulatedFrames&&!captureInfo.TotalMetadataBufferSize){
+    remoteCursor->UpdateShape(duplication.Get(),captureInfo);desktopResource.Reset();duplication->ReleaseFrame();++pointerOnlyUpdates;
+    captureInfo={};
+    acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
+    acquireResult=duplication->AcquireNextFrame(acquireTimeout,&captureInfo,&desktopResource);
+   }
 			if (acquireResult == DXGI_ERROR_WAIT_TIMEOUT)
 			{
 				++captureTimeouts;
@@ -1002,7 +1028,9 @@ int wmain(int argc, wchar_t **argv)
 				return 20;
 			}
 			copyStart = Clock::now();
-   lastCaptureStart=copyStart;
+   // Only a real capture starts the spacing interval. A repeated snapshot
+   // must not: the update that follows it would wait up to 0.8 periods.
+   if(SUCCEEDED(acquireResult))lastCaptureStart=copyStart;
    if(stageTrace.Enabled()){stages.t0=StageUtcUs();stages.acquireWait=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(copyStart-captureStart).count());stages.accumulated=captureInfo.AccumulatedFrames;}
 			if (limitCapture)
 			{
@@ -1040,7 +1068,7 @@ int wmain(int argc, wchar_t **argv)
 			ComPtr<ID3D11Texture2D> desktopTexture;
 			if (FAILED(desktopResource.As(&desktopTexture)))
 				return 20;
-			d3dContext->CopyResource(texture.Get(), desktopTexture.Get());
+			d3dContext->CopyResource(texture.Get(), desktopTexture.Get());keepAliveCached=false;
 			if(remoteCursor)remoteCursor->UpdateShape(duplication.Get(),captureInfo);
 			else desktopPointer.Draw(d3dDevice.Get(),d3dContext.Get(),duplication.Get(),texture.Get(),captureInfo,Width,Height);
    if(partialFrames){
@@ -1081,13 +1109,12 @@ int wmain(int argc, wchar_t **argv)
 
 		const auto encodeStart = Clock::now();
   if(stageTrace.Enabled())stages.t1=StageUtcUs();
-		release.sync.value = ++timeline;
   pyrowave_encoder frameEncoder=encoder;pyrowave_rate_control frameRate=rate;
   // Receiver-loss scaling shrinks the encoded frame. rate stays the unscaled
   // budget that the link and send-deadline controls below keep adjusting.
   const double budgetScale=runtimeBudgetScale.load(std::memory_order_relaxed);
   frameRate.maximum_bitstream_size=std::max<size_t>(65536,size_t(double(rate.maximum_bitstream_size)*budgetScale))&~size_t(3);
-  VkRect2D crop{};bool partialFrame=false;
+  VkRect2D crop{};bool partialFrame=false,keepAlive=false;
   if(partialFrames){
    const uint64_t drops=networkSender?networkSender->droppedFrames.load():0;
    // A frame replaced in the send mailbox never reached the receiver. The
@@ -1098,15 +1125,22 @@ int wmain(int argc, wchar_t **argv)
    // resynchronise with a full frame.
    const bool sendDropped=drops!=lastSenderDrops;
    const bool dropNeedsFull=sendDropped&&((!publishedPartial[1]&&publishedPartial[0])||previousEncodeSawDrop);
-   bool full=damageUnknown||frame==0||frame-lastFullFrame>=uint64_t(CaptureFps)||dropNeedsFull;
+   if(frameDamageValid){if(!refreshRegionValid)refreshSinceFrame=frame;unite(refreshRegion,refreshRegionValid,frameDamage);}
+   // Every second while the stream starts (the first full frame may be lost
+   // before the receiver is ready), every five seconds afterwards.
+   const uint64_t fullInterval=uint64_t(CaptureFps)*(frame<uint64_t(CaptureFps)*5?1:5);
+   bool full=damageUnknown||frame==0||frame-lastFullFrame>=fullInterval||dropNeedsFull;
    if(damageUnknown)++fullUnknown;else if(dropNeedsFull)++fullDropped;else if(full)++fullPeriodic;
    if(frameDamageValid)liveDamageArea.push_back(double(frameDamage.right-frameDamage.left)*(frameDamage.bottom-frameDamage.top)/(double(Width)*Height));
    lastSenderDrops=drops;previousEncodeSawDrop=sendDropped;
    // Resend the previous two frames' damage so one lost partial frame heals.
    RECT region=frameDamage;bool regionValid=frameDamageValid;
    for(int i=0;i<2;++i)if(damageHistoryValid[i])unite(region,regionValid,damageHistory[i]);
+   // All damage is resent once more within a second of first appearing.
+   const bool repair=!full&&refreshRegionValid&&frame-refreshSinceFrame>=uint64_t(CaptureFps);
+   if(repair){unite(region,regionValid,refreshRegion);++repairFrames;}
    if(!full){
-    if(!regionValid){region={0,0,1,1};regionValid=true;} // cadence keep-alive
+    if(!regionValid){region={0,0,1,1};regionValid=true;keepAlive=true;} // cadence keep-alive
     const int bw=region.right-region.left,bh=region.bottom-region.top;int cw=0,ch=0;
     for(int w:PartialWidths)if(w>=bw&&w<=Width){cw=w;break;}
     for(int h:PartialHeights)if(h>=bh&&h<=Height){ch=h;break;}
@@ -1124,27 +1158,42 @@ int wmain(int argc, wchar_t **argv)
    }
    if(partialFrame)++totalPartialFrames;
    else{++totalFullFrames;lastFullFrame=frame;damageUnknown=false;damageHistoryValid[0]=damageHistoryValid[1]=false;}
+   // This frame's own damage starts the next repair interval: the repair or
+   // full frame that carried it can be lost as well.
+   if(!partialFrame||repair){refreshRegionValid=frameDamageValid;if(frameDamageValid){refreshRegion=frameDamage;refreshSinceFrame=frame;}}
    if(partialFrame){damageHistory[1]=damageHistory[0];damageHistoryValid[1]=damageHistoryValid[0];damageHistory[0]=frameDamage;damageHistoryValid[0]=frameDamageValid;}
    frameDamageValid=false;
   }
   scaleInfo.crop_rect=partialFrame?&crop:nullptr;
+		size_t packetCount=0;bool frameUsable=true;
+  auto encodeEnd=encodeStart,packetizeStart=encodeStart,packetizeEnd=encodeStart;
+  // The snapshot has not changed since this keep-alive was encoded; the
+  // receiver decodes every frame independently, so the same bytes are valid.
+  const bool reuseKeepAlive=keepAlive&&partialFrame&&keepAliveCached&&keepAliveBytes.size()<=bitstream.size()&&keepAlivePackets.size()<=packets.size()&&
+   crop.offset.x==keepAliveCrop.offset.x&&crop.offset.y==keepAliveCrop.offset.y&&crop.extent.width==keepAliveCrop.extent.width&&crop.extent.height==keepAliveCrop.extent.height;
+  if(reuseKeepAlive){
+   std::memcpy(bitstream.data(),keepAliveBytes.data(),keepAliveBytes.size());
+   std::copy(keepAlivePackets.begin(),keepAlivePackets.end(),packets.begin());
+   packetCount=keepAlivePackets.size();++keepAliveReused;
+   encodeEnd=packetizeStart=packetizeEnd=Clock::now();
+  }else{
+		release.sync.value = ++timeline;
 		if (!check(pyrowave_encoder_encode_gpu_scaled(frameEncoder, &acquire, &release, &scaleInfo, &frameRate), "GPU encode"))
 			return 14;
-		const auto encodeEnd = Clock::now();
+		encodeEnd = Clock::now();
   if(stageTrace.Enabled())stages.t1Return=StageUtcUs();
 		liveEncodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
 
-		const auto packetizeStart = Clock::now();
+		packetizeStart = Clock::now();
   const void* mappedBitstream=nullptr;const void* mappedMetadata=nullptr;size_t mappedSize=0,metadataSize=0;
   if(!check(pyrowave_encoder_get_mapped_raw_bitstream(frameEncoder,&mappedBitstream,&mappedSize,&mappedMetadata,&metadataSize),"wait for encoded GPU frame"))return 15;
   const auto gpuReadbackEnd=Clock::now();
   if(stageTrace.Enabled())stages.t2=StageUtcUs();
   liveGpuReadbackMs.push_back(std::chrono::duration<double,std::milli>(gpuReadbackEnd-packetizeStart).count());
-		size_t packetCount = 0;
   // Partial frames reserve packet 0 and 16 bytes for the region descriptor.
   const size_t descriptorBytes=partialFrame?16:0,firstPacket=partialFrame?1:0;
   char tableProblem[192]={};
-  bool frameUsable=!blockTableProblem(mappedMetadata,metadataSize,mappedSize,bitstream.size()-descriptorBytes,tableProblem,sizeof(tableProblem));
+  frameUsable=!blockTableProblem(mappedMetadata,metadataSize,mappedSize,bitstream.size()-descriptorBytes,tableProblem,sizeof(tableProblem));
   if(frameUsable){
    if (!check(pyrowave_encoder_compute_num_packets(frameEncoder, packetBoundary, &packetCount), "compute packet count"))
     return 15;
@@ -1172,14 +1221,19 @@ int wmain(int argc, wchar_t **argv)
     packets[0]={0,sizeof(descriptor)};++packetCount;
    }
   }
+		packetizeEnd = Clock::now();
+		livePacketizeMs.push_back(std::chrono::duration<double, std::milli>(packetizeEnd - packetizeStart).count());
+  liveCpuPacketizeMs.push_back(std::chrono::duration<double,std::milli>(packetizeEnd-gpuReadbackEnd).count());
+  if(keepAlive&&partialFrame&&frameUsable){
+   size_t used=0;for(size_t i=0;i<packetCount;++i)used=std::max(used,size_t(packets[i].offset)+size_t(packets[i].size));
+   if(used<=bitstream.size()){keepAliveBytes.assign(bitstream.begin(),bitstream.begin()+used);keepAlivePackets.assign(packets.begin(),packets.begin()+packetCount);keepAliveCrop=crop;keepAliveCached=true;}
+  }
+  }
 		uint64_t frameBytes = 0;
 		for (size_t i = 0; i < packetCount; ++i)
 			frameBytes += packets[i].size;
-		const auto packetizeEnd = Clock::now();
   ++totalEncodedFrames;totalEncodedBytes+=frameBytes;liveEncodedBytes.push_back(double(frameBytes));
   if(stageTrace.Enabled())stages.packetized=StageUtcUs();
-		livePacketizeMs.push_back(std::chrono::duration<double, std::milli>(packetizeEnd - packetizeStart).count());
-  liveCpuPacketizeMs.push_back(std::chrono::duration<double,std::milli>(packetizeEnd-gpuReadbackEnd).count());
   // Include encryption, IPv4/UDP and Ethernet framing/IFG in the link budget.
   // Quality changes to fit the link; the capture FPS target never changes here.
   uint64_t estimatedWireBytes=0;
@@ -1197,7 +1251,7 @@ int wmain(int argc, wchar_t **argv)
    else if(unscaledWireBytes<wireBytesPerFrame*0.98&&rate.maximum_bitstream_size<std::min(maxFrameBytes,sendDeadlineBudget))
     rate.maximum_bitstream_size=std::min(std::min(maxFrameBytes,sendDeadlineBudget),rate.maximum_bitstream_size+std::max<size_t>(256,rate.maximum_bitstream_size/200))&~size_t(3);
   }
-		if (FAILED(d3dContext4->Wait(fence.Get(), timeline)))
+		if (!reuseKeepAlive && FAILED(d3dContext4->Wait(fence.Get(), timeline)))
 		{
 			std::fprintf(stderr, "D3D11 wait for Vulkan encode failed\n");
 			return 18;

@@ -32,6 +32,8 @@
 #include "pyrowave_rio_receiver.h"
 #include "pyrowave_coalesced_receiver.h"
 #include "display_timing_map.h"
+#include "present_pacer.h"
+#include "present_queue_drain.h"
 #include "stream_scheduling.h"
 
 namespace {
@@ -77,13 +79,22 @@ struct DatagramHeader {
 #pragma pack(pop)
 static_assert(sizeof(DatagramHeader) == 28, "unexpected PyroWave UDP v5 header size");
 constexpr size_t FragmentPayloadBytes = MaxDatagramBytes - 32 - sizeof(DatagramHeader);
+// Packet bytes are fully written before a packet counts as received, so the
+// buffers need no zero fill (at 165 FPS that cleared over 100 MB/s).
+template<class T>struct NoInitAllocator:std::allocator<T>{
+ template<class U>struct rebind{using other=NoInitAllocator<U>;};
+ NoInitAllocator()=default;template<class U>NoInitAllocator(const NoInitAllocator<U>&){}
+ template<class U>void construct(U*p){::new(static_cast<void*>(p))U;}
+ template<class U,class...A>void construct(U*p,A&&...a){::new(static_cast<void*>(p))U(std::forward<A>(a)...);}
+};
+using PacketBytes=std::vector<uint8_t,NoInitAllocator<uint8_t>>;
 #pragma pack(push, 1)
 struct ClockMessage {uint32_t magic,version;uint64_t hostSent,laptopReceived,laptopSent;uint32_t nonce,pid;};
 #pragma pack(pop)
 static_assert(sizeof(ClockMessage)==40,"unexpected clock message size");
 
 struct FrameBuffer {
-	std::vector<std::vector<uint8_t>> packets;
+	std::vector<PacketBytes> packets;
 	std::vector<uint32_t> packetSizes;
 	uint32_t frame = 0;
 	uint32_t magic = DatagramMagic;
@@ -354,7 +365,7 @@ void NetworkReceiveLoop(SOCKET socket, HANDLE frameReady, std::mutex &mailboxMut
 {
 	SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
  if(receiveCpu>=0){if(!SetThreadAffinityMask(GetCurrentThread(),DWORD_PTR(1)<<receiveCpu)){std::fprintf(stderr,"Receive affinity failed: %lu\n",GetLastError());}else appliedReceiveCpu.store(receiveCpu);}
-	std::vector<std::vector<uint8_t>> packetData;
+	std::vector<PacketBytes> packetData;
 	std::vector<std::vector<uint8_t>> fragmentSeen;
 	std::vector<uint16_t> fragmentCounts;
 	std::vector<uint16_t> receivedFragmentCounts;
@@ -554,6 +565,8 @@ int wmain(int argc, wchar_t **argv)
 	bool haveClockCalibration = false;
 	bool forceCpu = false;
 	bool waitablePresent = false;
+	bool pacedPresent = false;
+	int pacedMode = -1; // -1: automatic, 0: off, 1: on
 	UINT preferredRenderer = 0;
 	bool chroma444 = false;
 	bool traceStages=false;
@@ -600,6 +613,8 @@ int wmain(int argc, wchar_t **argv)
 		else if (!wcscmp(argv[i], L"--renderer-vendor") && i+1<argc) preferredRenderer=wcstoul(argv[++i],nullptr,16);
 		else if (!wcscmp(argv[i], L"--chroma444")) chroma444=true;
 		else if (!wcscmp(argv[i], L"--waitable-present")) waitablePresent=true;
+		else if (!wcscmp(argv[i], L"--paced-present")) pacedMode=1;
+		else if (!wcscmp(argv[i], L"--no-paced-present")) pacedMode=0;
   else if (!wcscmp(argv[i],L"--flush-before-present"))flushBeforePresent=true;
   else if (!wcscmp(argv[i],L"--decode-fragment"))fragmentDecode=true;
   else if (!wcscmp(argv[i],L"--client-cursor"))clientCursor=true;
@@ -620,6 +635,23 @@ int wmain(int argc, wchar_t **argv)
  if(receiveCpu>=0){DWORD_PTR allowed=0,system=0;if(!GetProcessAffinityMask(GetCurrentProcess(),&allowed,&system)||!(allowed&(DWORD_PTR(1)<<receiveCpu))){fprintf(stderr,"Requested receive processor is unavailable\n");return 1;}}
 #ifdef SIDEWAVE_TEST_NVIDIA_DEFAULT
  preferredRenderer=0x10de;
+#endif
+ // Pacing by source time evens out the cadence when presents wait for vblank, e.g. 60 FPS
+ // on a 165 Hz panel: judder halved for about +1.5 ms (2026-12-15 A/B). With tearing every
+ // frame already shows on arrival at an even rate, and pacing would replay capture jitter
+ // instead (more gaps over 25 ms in the same A/B), so automatic mode leaves it off there.
+ pacedPresent=pacedMode<0?!allowTearing:pacedMode==1;
+#ifdef SIDEWAVE_TEST_PACED_PRESENT_ALTERNATE
+ // A/B in one process: pacing on in odd 30 s phases, off in even ones.
+ const bool pacedAlternate=true;
+#else
+ const bool pacedAlternate=false;
+#endif
+#ifdef SIDEWAVE_TEST_QUEUE_DRAIN_ALTERNATE
+ // A/B in one process: queue draining on in odd 20 s phases, off in even ones.
+ const bool drainAlternate=true;
+#else
+ const bool drainAlternate=false;
 #endif
 	if(Width<640||Width>3840||Height<480||Height>2160||Width%2||Height%2||secretFile.empty()||!trustedPeer)return 1;
 	try{videoCrypto.SetEncrypted(encryptedVideo);videoCrypto.Load(secretFile.c_str());}catch(const std::exception&e){fprintf(stderr,"%s\n",e.what());return 1;}
@@ -810,10 +842,22 @@ int wmain(int argc, wchar_t **argv)
 	uint64_t liveDisplayed = 0;
 	UINT lastDisplayId = 0;
 	bool haveDisplayFeedback = false;
-	struct SubmittedFrame{UINT id;uint64_t sourceUtcMs;uint32_t frame;};
+	struct SubmittedFrame{UINT id;uint64_t sourceUtcMs;uint32_t frame;LONGLONG readyQpc;};
 	std::deque<SubmittedFrame> submitted;
+	// Display cadence from DXGI refresh counts: how many refreshes separate two
+	// consecutively displayed frames, against their source spacing.
+	PresentPacer pacer;
+	// A tearing Present never waits for the display, so there is no queue to drain.
+	PresentQueueLimit queueLimit;PresentQueueDrain queueDrain;bool drainQueue=!allowTearing;double presentCallMs=0.0,arrivalToDisplayMs=0.0;uint64_t presentCalls=0,arrivalToDisplayCount=0;
+	// Smoothed spacing of arriving frames, repeated ones included.
+	const HANDLE holdTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+	double arrivalMs=0.0;auto lastArrival=Clock::time_point{};
+	UINT lastShownId=0,lastShownRefresh=0;uint64_t lastShownSource=0;bool skippedSinceShown=false;
+	uint64_t vsyncGaps[5]={},cadenceJudder=0,presentSkips=0;
+	std::vector<double> intervalCadenceErrors;intervalCadenceErrors.reserve(512);
 	double liveLatencyMs = 0.0;
 	double liveNetworkFps = 0.0;
+	double liveMbps = 0.0;
 	std::wstring statsPath;
 	std::wstring calibrationPath;
 	const std::wstring snapshotRequest=runtimeRoot+L"\\snapshot.request";
@@ -928,12 +972,26 @@ int wmain(int argc, wchar_t **argv)
 			length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"present_gap_p95_ms_1s\":%.3f,\"present_gap_max_ms_1s\":%.3f,\"local_cursor_visible\":%s,\"local_cursor_movement_seen\":%s,\"local_cursor_idle_ms\":%llu,\"local_cursor_hide_after_ms\":%llu}\n",gapP95,gapMax,localPointerVisible?"true":"false",localPointerLastMove?"true":"false",(unsigned long long)(localPointerLastMove?GetTickCount64()-localPointerLastMove:0),(unsigned long long)LocalPointerIdleMs);
 			intervalPresentGaps.clear();
 		}
+		if(length>1&&length<int(sizeof(json))){
+			std::sort(intervalCadenceErrors.begin(),intervalCadenceErrors.end());std::sort(pacer.holds.begin(),pacer.holds.end());
+			const double errorP95=intervalCadenceErrors.empty()?0.0:intervalCadenceErrors[(intervalCadenceErrors.size()-1)*95/100];
+			const double errorMax=intervalCadenceErrors.empty()?0.0:intervalCadenceErrors.back();
+			const double holdP95=pacer.holds.empty()?0.0:pacer.holds[(pacer.holds.size()-1)*95/100];
+			length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"paced_present\":%s,\"paced_delay_ms\":%.3f,\"paced_frames_total\":%llu,\"paced_late_frames_total\":%llu,\"paced_unpaced_frames_total\":%llu,\"paced_hold_p95_ms_1s\":%.3f,\"display_refresh_gaps_total\":[%llu,%llu,%llu,%llu,%llu],\"display_cadence_error_p95_ms_1s\":%.3f,\"display_cadence_error_max_ms_1s\":%.3f,\"display_cadence_judder_total\":%llu,\"display_present_skips_total\":%llu}\n",
+				pacedPresent?"true":"false",pacer.DelayMs(),(unsigned long long)pacer.paced,(unsigned long long)pacer.late,(unsigned long long)pacer.unpaced,holdP95,
+				(unsigned long long)vsyncGaps[0],(unsigned long long)vsyncGaps[1],(unsigned long long)vsyncGaps[2],(unsigned long long)vsyncGaps[3],(unsigned long long)vsyncGaps[4],
+				errorP95,errorMax,(unsigned long long)cadenceJudder,(unsigned long long)presentSkips);
+			intervalCadenceErrors.clear();pacer.holds.clear();
+			if(length>1&&length<int(sizeof(json))){length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"queue_drain_active\":%s,\"queue_drains_total\":%llu,\"queue_holds_total\":%llu,\"queue_hold_timeouts_total\":%llu,\"present_call_mean_ms_1s\":%.3f,\"arrival_to_display_mean_ms_1s\":%.3f,\"arrival_interval_ms\":%.3f}\n",
+				drainQueue?"true":"false",(unsigned long long)queueDrain.drained,(unsigned long long)queueLimit.held,(unsigned long long)queueLimit.timeouts,presentCalls?presentCallMs/double(presentCalls):0.0,arrivalToDisplayCount?arrivalToDisplayMs/double(arrivalToDisplayCount):-1.0,arrivalMs);}
+			presentCallMs=arrivalToDisplayMs=0.0;presentCalls=arrivalToDisplayCount=0;
+		}
 		if(length<=0||length>=int(sizeof(json)))return;
 		length-=2;
 		const auto latencyAge=etwFeedback.valid?uint64_t(etwFeedback.delayMs):(lastDisplayLatency==Clock::time_point{}?uint64_t(60000):uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-lastDisplayLatency).count()));
 		length+=snprintf(json+length,sizeof(json)-length,",\"last_latency_sample_age_ms\":%llu,\"display_latency_window_samples\":%llu,\"encrypted_video\":%s,\"receive_transport\":\"%s\",\"rio_receive_batches\":%llu,\"rio_receive_waits\":%llu,\"receive_coalescing_requested\":%s,\"receive_coalescing_enabled\":%s,\"receive_messages\":%llu,\"coalesced_messages\":%llu,\"coalesced_datagrams\":%llu,\"max_receive_batch\":%llu}\n",(unsigned long long)latencyAge,(unsigned long long)(etwFeedback.valid?etwFeedback.window:stats.displayLatency.size()),encryptedVideo?"true":"false",receiveRio?"rio":coalescedReader?"coalesced":"recvfrom",(unsigned long long)(rioReader?rioReader->Batches():0),(unsigned long long)(rioReader?rioReader->Waits():0),receiveCoalesced?"true":"false",coalescedReader?"true":"false",(unsigned long long)(coalescedReader?coalescedReader->Messages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedMessages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedDatagrams():0),(unsigned long long)(coalescedReader?coalescedReader->MaximumBatch():0));
 		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"stage_trace_enabled\":%s,\"stage_trace_dropped\":%llu,\"stage_trace_error\":%lu,\"present_sync_interval\":0,\"present_flags\":%u,\"tearing_requested\":%s,\"swap_buffers\":2,\"maximum_frame_latency\":1}\n",stageTrace.Enabled()?"true":"false",stageTrace.Dropped(),stageTrace.Error(),renderer.PresentFlags(),allowTearing?"true":"false");
+		length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"stage_trace_enabled\":%s,\"stage_trace_dropped\":%llu,\"stage_trace_error\":%lu,\"present_sync_interval\":0,\"present_flags\":%u,\"tearing_requested\":%s,\"swap_buffers\":%u,\"maximum_frame_latency\":1}\n",stageTrace.Enabled()?"true":"false",stageTrace.Dropped(),stageTrace.Error(),renderer.PresentFlags(),allowTearing?"true":"false",renderer.swapBuffers);
 		if(length<=0||length>=int(sizeof(json)))return;
 		length-=2;
 		length+=snprintf(json+length,sizeof(json)-length,",\"capture_timestamp_kind\":\"%s\",\"hud_latency_available\":%s,\"hud_latency_ms\":%.3f,\"hud_latency_endpoint\":\"%s\"}\n",snapshotCaptureTimestamps?"snapshot":"desktop_update",haveClockCalibration&&haveDisplayFeedback&&latencyAge<5000?"true":"false",liveLatencyMs,"system_display");
@@ -970,7 +1028,7 @@ int wmain(int argc, wchar_t **argv)
 		// it on every frame (and every idle UI wake) unless a diagnostic trace
 		// explicitly needs the raw feedback.
 		if((!renderer.PresentFlags()||stageTrace.Enabled()) && renderer.DisplayStatistics(displayStats) && displayStats.PresentCount!=lastDisplayId){
-			lastDisplayId=displayStats.PresentCount;
+			const UINT previousDisplayId=lastDisplayId;lastDisplayId=displayStats.PresentCount;
 			for(const auto& frame:submitted)if(frame.id==displayStats.PresentCount){
 				LARGE_INTEGER counter{},frequency{};QueryPerformanceCounter(&counter);QueryPerformanceFrequency(&frequency);
 				const double displayUtc=double(UtcMs())-double(counter.QuadPart-displayStats.SyncQPCTime.QuadPart)*1000.0/frequency.QuadPart+
@@ -987,6 +1045,27 @@ int wmain(int argc, wchar_t **argv)
 					stats.displayLatency.push_back(age);if(stats.displayLatency.size()>512)stats.displayLatency.pop_front();
 					++stats.displaySamples;++liveDisplayed;haveDisplayFeedback=true;lastDisplayLatency=now;
 				}
+				if(!renderer.PresentFlags()){
+					const double refreshMs=1000.0/std::max<DWORD>(1,screenMode.dmDisplayFrequency);
+					const double shownAfterMs=double(displayStats.SyncQPCTime.QuadPart-frame.readyQpc)*1000.0/frequency.QuadPart+int32_t(displayStats.PresentRefreshCount-displayStats.SyncRefreshCount)*refreshMs;
+					queueDrain.Displayed(shownAfterMs,refreshMs);arrivalToDisplayMs+=shownAfterMs;++arrivalToDisplayCount;
+					// Frames submitted after the previous displayed one that never showed;
+					// repeats of a neighbouring source update lose no motion.
+					UINT lost=0;
+					if(previousDisplayId)for(const auto& f:submitted)if(int32_t(f.id-previousDisplayId)>0&&int32_t(frame.id-f.id)>0&&f.sourceUtcMs!=frame.sourceUtcMs&&f.sourceUtcMs!=lastShownSource)++lost;
+					if(lost){presentSkips+=lost;skippedSinceShown=true;}
+					// Measure each new source update against the last one shown.
+					if(!lastShownId||frame.sourceUtcMs!=lastShownSource){
+						const int32_t refreshes=int32_t(displayStats.PresentRefreshCount-lastShownRefresh);
+						if(lastShownId&&!skippedSinceShown&&refreshes>0&&refreshes<64){
+							const double periodMs=1000.0/std::max<DWORD>(1,screenMode.dmDisplayFrequency);
+							const double error=refreshes*periodMs-(double(frame.sourceUtcMs)-double(lastShownSource));
+							intervalCadenceErrors.push_back(std::abs(error));if(std::abs(error)>periodMs+1.0)++cadenceJudder;
+							++vsyncGaps[std::min(refreshes,5)-1];
+						}
+						lastShownId=frame.id;lastShownRefresh=displayStats.PresentRefreshCount;lastShownSource=frame.sourceUtcMs;skippedSinceShown=false;
+					}
+				}
 				break;
 			}
 			while(!submitted.empty() && int32_t(submitted.front().id-displayStats.PresentCount)<=0)submitted.pop_front();
@@ -998,6 +1077,12 @@ int wmain(int argc, wchar_t **argv)
 			static uint64_t previousComplete = 0;
 			liveNetworkFps = double(completed - previousComplete) / reportSeconds;
 			previousComplete = completed;
+			// HUD bandwidth: UDP payload bytes received from the socket in the
+			// last window, including FEC parity and encryption overhead.
+			const uint64_t wire = networkStats.wireBytes.load(std::memory_order_relaxed);
+			static uint64_t previousWire = 0;
+			liveMbps = double(wire - previousWire) * 8.0 / reportSeconds / 1000000.0;
+			previousWire = wire;
 			const double measuredFps = double(livePresented) / reportSeconds;
 			instantaneousFps = measuredFps;
 			displayedFps=etwFeedback.valid?etwFeedback.fps:double(liveDisplayed)/reportSeconds;liveDisplayed=0;
@@ -1011,6 +1096,8 @@ int wmain(int argc, wchar_t **argv)
             else haveDisplayFeedback=!renderer.PresentFlags()&&!stats.displayLatency.empty()&&lastDisplayLatency!=Clock::time_point{}&&now-lastDisplayLatency<std::chrono::seconds(1);
             const double overlayFps=haveDisplayFeedback?displayedFps:instantaneousFps;
 			const auto& latencySamples=stats.displayLatency;
+            wchar_t bandwidth[32];
+            swprintf(bandwidth,32,liveMbps<100.0?L"   BW %.1f Mbps":L"   BW %.0f Mbps",liveMbps);
             if(etwFeedback.valid&&haveClockCalibration){
                 liveLatencyMs=etwFeedback.mean;
                 overlayText=L"FPS "+std::to_wstring(int(overlayFps+0.5))+L"   LAT "+std::to_wstring(int(liveLatencyMs+0.5))+L" ms";
@@ -1030,6 +1117,7 @@ int wmain(int argc, wchar_t **argv)
 			}
 			else
 				overlayText = L"FPS " + std::to_wstring(int(overlayFps + 0.5)) + L"   LAT -- ms";
+			overlayText += bandwidth;
 
 			renderer.UpdateOverlay(overlayText);
 			lastOverlay = now;
@@ -1049,7 +1137,7 @@ int wmain(int argc, wchar_t **argv)
 						// Renewals must not briefly publish an empty latency window as zero.
 						const double correction=double(offset)-double(hostOffsetMs);
 						if(!haveClockCalibration||std::abs(correction)>5.0){
-							stats.recentLatency.clear();stats.displayLatency.clear();lastValidLatency=Clock::time_point{};lastDisplayLatency=Clock::time_point{};
+							stats.recentLatency.clear();stats.displayLatency.clear();lastValidLatency=Clock::time_point{};lastDisplayLatency=Clock::time_point{};pacer.Reset();
 						}else{
 							for(auto* samples:{&stats.recentLatency,&stats.displayLatency}){
 								for(auto& age:*samples)age-=correction;
@@ -1087,12 +1175,21 @@ int wmain(int argc, wchar_t **argv)
 		YieldTopmostIfForegroundChanged(window, seenForeground);
 		if (!running.load(std::memory_order_relaxed))
 			break;
+		LARGE_INTEGER readyQpc{};QueryPerformanceCounter(&readyQpc);
 		// Wait before selecting the latest mailbox frame, so rendering never
 		// holds an older frame while the display queue is full.
 		if(renderer.FrameLatencyReady() && WaitForSingleObject(frameReady,0)==WAIT_OBJECT_0){
 			// Some hybrid-GPU drivers fail to signal this object after a burst.
 			// Bound the wait so that a driver issue cannot freeze the screen.
 			WaitForSingleObject(renderer.FrameLatencyReady(),8);
+			if(drainQueue){
+				const auto holdStart=Clock::now();DXGI_FRAME_STATISTICS shown{};
+				for(auto now=holdStart;renderer.DisplayStatistics(shown)&&queueLimit.Hold(renderer.LastPresentId(),shown.PresentCount,
+					std::chrono::duration<double,std::milli>(now-holdStart).count(),std::chrono::duration<double,std::milli>(now-start).count());now=Clock::now()){
+					LARGE_INTEGER due{};due.QuadPart=-3000; // 0.3 ms
+					if(!holdTimer||!SetWaitableTimerEx(holdTimer,&due,0,nullptr,nullptr,nullptr,0)||WaitForSingleObject(holdTimer,5)!=WAIT_OBJECT_0)Sleep(1);
+				}
+			}
 		}
 
 		bool haveFrame = false;
@@ -1114,6 +1211,9 @@ int wmain(int argc, wchar_t **argv)
 		if (haveFrame)
 		{
 			++stats.selectedFrames;
+			{const auto now=Clock::now();const double gap=std::chrono::duration<double,std::milli>(now-lastArrival).count();lastArrival=now;
+			 // Several frames can be taken at once after a hiccup.
+			 if(gap<100.0){const double each=gap/double(std::max<size_t>(1,pendingFrames.size()));arrivalMs=arrivalMs>0.0?0.95*arrivalMs+0.05*each:each;}}
 			const auto decodeStart = Clock::now();
    const uint64_t pushStartUs=stageTrace.Enabled()?StageUtcUs():0;
    uint64_t t5=0,t5Return=0,t7=0,t8=0,t8Return=0,t8Qpc=0;
@@ -1152,11 +1252,21 @@ int wmain(int argc, wchar_t **argv)
     if(stageTrace.Enabled()){gpuProbe.End();if(gpuPresent)gpuPresent->WatchRenderCompletion(renderFenceProbe,currentFrame.frame);}
     if(flushBeforePresent)renderer.Context()->Flush();
     if(stageTrace.Enabled()){t8=StageUtcUs();t8Qpc=StageQpc();}
+				if(drainAlternate){const bool on=((GetTickCount64()/20000)&1)!=0;if(on!=drainQueue)queueDrain.Reset();drainQueue=on&&!allowTearing;}
+				// The canvas already holds this frame; the next one is presented as usual.
+				if(drainQueue&&queueDrain.Skip(std::chrono::duration<double,std::milli>(Clock::now()-start).count(),arrivalMs,1000.0/std::max<DWORD>(1,screenMode.dmDisplayFrequency)))renderer.Context()->Flush();
+				else{
+				if(pacedAlternate){const bool on=((GetTickCount64()/30000)&1)!=0;if(on&&!pacedPresent)pacer.Reset();pacedPresent=on;}
+				if(pacedPresent&&haveClockCalibration&&currentFrame.captureUtcMs)
+					pacer.Hold(double(StageUtcUs())/1000.0-double(currentFrame.captureUtcMs)-double(hostOffsetMs),currentFrame.captureUtcMs,
+						1000.0/std::max<DWORD>(1,screenMode.dmDisplayFrequency),frameReady);
 				displayTiming.Present(currentFrame.frame,currentFrame.captureUtcMs,hostOffsetMs,clockErrorMs,haveClockCalibration,snapshotCaptureTimestamps);
+				const auto presentCall=Clock::now();
 				renderer.PresentVideo();
+				presentCallMs+=std::chrono::duration<double,std::milli>(Clock::now()-presentCall).count();++presentCalls;
     if(stageTrace.Enabled())t8Return=StageUtcUs();
 				const UINT presentId=(!renderer.PresentFlags()||stageTrace.Enabled())?renderer.LastPresentId():0;
-				if(presentId){submitted.push_back({presentId,currentFrame.captureUtcMs,currentFrame.frame});if(submitted.size()>1024)submitted.pop_front();}
+				if(presentId){submitted.push_back({presentId,currentFrame.captureUtcMs,currentFrame.frame,readyQpc.QuadPart});if(submitted.size()>1024)submitted.pop_front();}
     if(stageTrace.Enabled()){
      char row[1200];snprintf(row,sizeof(row),"{\"type\":\"receiver\",\"pid\":%lu,\"frame\":%u,\"t4_first_us\":%llu,\"t4_complete_us\":%llu,\"selected_us\":%llu,\"push_start_us\":%llu,\"t5_us\":%llu,\"t5_return_us\":%llu,\"t7_submit_us\":%llu,\"t8_call_us\":%llu,\"t8_return_us\":%llu,\"t8_qpc\":%llu,\"present_id\":%u,\"clock_offset_us\":%lld,\"clock_bound_us\":%lld,\"calibrated\":%s,\"trace_dropped\":%llu}\n",GetCurrentProcessId(),currentFrame.frame,currentFrame.firstReceivedUs,currentFrame.completeUs,selectedUs,pushStartUs,t5,t5Return,t7,t8,t8Return,t8Qpc,presentId,(long long)hostOffsetMs*1000,(long long)clockErrorMs*1000,haveClockCalibration?"true":"false",stageTrace.Dropped());stageTrace.Publish(row);
     }
@@ -1181,6 +1291,7 @@ int wmain(int argc, wchar_t **argv)
 						if (stats.recentLatency.size() > 512)
 							stats.recentLatency.pop_front();
 					}
+				}
 				}
 			}
    else if(readyFrame){++stats.decodeFailedFrames;if(stageTrace.Enabled()){gpuProbe.Decoded();gpuProbe.End();}}

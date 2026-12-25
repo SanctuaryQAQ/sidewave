@@ -1,0 +1,104 @@
+SideWave addition on top of pyrowave-gpu-safety.patch (applied by build.ps1).
+
+- pyrowave_encoder_set_quality_floor: rate control may stop below the maximum
+  size once more bytes remove almost no distortion. Off by default.
+
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index 7f7bb54..20c9d75 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -31,6 +31,7 @@ EXPORTS
+ 	pyrowave_encoder_compute_num_packets_with_padding
+ 	pyrowave_encoder_compute_num_critical_packets
+ 	pyrowave_encoder_set_ycbcr_scaling_factor
++	pyrowave_encoder_set_quality_floor
+ 	pyrowave_encoder_packetize
+ 	pyrowave_encoder_packetize_with_padding
+ 	pyrowave_encoder_get_mapped_raw_bitstream
+diff --git a/pyrowave.h b/pyrowave.h
+index afc2287..d8e0515 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -463,6 +463,11 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_set_ycbcr_scaling_factor(pyrowave_encoder encoder, float factor);
+ 
++// Stop spending bits when the least distortion removed per byte falls below this rate control
++// bucket (1.5 dB each), even if the maximum size allows more. 0 (default) fills the maximum size.
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_quality_floor(pyrowave_encoder encoder, int bucket);
++
+ // Synchronous encode API. For low-latency use cases, overlapping frames in encode is meaningless
+ // due to latency and the encoder is so fast anyway. This function will not block, but subsequent functions will.
+ // Calling an encode operation with synchronous API clobbers any previous encoded frame.
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index a6a2d74..b097b6b 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1693,6 +1693,11 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
+ 			encoder, packets, packet_boundary, 0, out_packets, bitstream, size);
+ }
+ 
++void pyrowave_encoder_set_quality_floor(pyrowave_encoder encoder, int bucket)
++{
++	encoder->encoder.set_quality_floor(bucket);
++}
++
+ void pyrowave_encoder_set_ycbcr_scaling_factor(pyrowave_encoder encoder, float factor)
+ {
+ 	encoder->ycbcr_scaling_factor = factor;
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index d41d5f9..0c6b083 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -73,6 +73,7 @@ struct RDOperation
+ struct Encoder::Impl final : public WaveletBuffers
+ {
+ 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
++	int quality_floor_bucket = 0;
+ 
+ 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+ 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+@@ -336,6 +337,15 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 	cmd.set_storage_buffer(0, 1, *quant_buffer);
+ 	cmd.dispatch(NumRDOBuckets * BlockSpaceSubdivision, 1, 1);
+ 
++	if (quality_floor_bucket > 0)
++	{
++		// With no payload allowed, every operation of the buckets below the floor
++		// is applied. Both passes only raise the quantizer, so order is irrelevant.
++		push.target_payload_size = 0;
++		cmd.push_constants(&push, 0, sizeof(push));
++		cmd.dispatch(std::min(quality_floor_bucket, NumRDOBuckets) * BlockSpaceSubdivision, 1, 1);
++	}
++
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+ 	cmd.end_region();
+@@ -1278,6 +1288,11 @@ const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)
+ 	return *impl->component_layer_views[component][level];
+ }
+ 
++void Encoder::set_quality_floor(int bucket)
++{
++	impl->quality_floor_bucket = bucket;
++}
++
+ bool Encoder::encode_pre_transformed(Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+ 	return impl->encode_pre_transformed(cmd, buffers, quant_scale);
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index 82a19b1..7018680 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -35,6 +35,10 @@ public:
+ 	};
+ 
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
++	// Stop spending bits once the least distortion removed per byte falls below
++	// this rate control bucket (1.5 dB each), even if target_size allows more.
++	// 0 fills target_size.
++	void set_quality_floor(int bucket);
+ 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+ 
+ 	// Debug hackery

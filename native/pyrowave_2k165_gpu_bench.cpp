@@ -20,11 +20,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <thread>
 #include <vector>
 #include "pyrowave_rio_sender.h"
 #include "pyrowave_live_stats_writer.h"
+#include "send_budget_control.h"
 #include "video_crypto.h"
 #include "desktop_pointer.h"
 #include "remote_cursor.h"
@@ -125,7 +127,8 @@ class DatagramSender {
  std::thread worker;
  std::atomic<HANDLE> wakePort{nullptr};
  std::vector<double> sendSamples, totalSamples,submitSamples,callSamples,slotSamples,prepareSamples;
- std::vector<double> publishIntervals,overwriteAges;
+ std::vector<double> publishIntervals,overwriteAges;std::vector<SendLoadSample> loadSamples;
+ std::vector<uint32_t> replacedFrames;
  Clock::time_point previousPublish{};
  void Run() {
   SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
@@ -224,6 +227,8 @@ class DatagramSender {
    }
   };
   size_t sequence=0;
+  const auto PacingBatch=std::chrono::microseconds(300),PacingCatchUp=std::chrono::microseconds(1000);
+  HANDLE pacingTimer=pacingMbps>0?CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS):nullptr;
   while(true) {
    { std::unique_lock<std::mutex> lock(mutex);
     if(pipeline){if(!available&&!stopping){lock.unlock();collect(INFINITE);continue;}}
@@ -239,8 +244,8 @@ class DatagramSender {
    auto flight=std::make_shared<Flight>();flight->begin=begin;flight->source=frame.started;flight->stages=frame.stages;flight->id=frame.id;flight->dequeue=dequeue;
    if(segmented||useRio||!contiguous)wire.clear();
    if(useFec)parity.assign(frame.count*FragmentPayloadBytes,0);
-   fragmentCounts.resize(frame.count);
-   for(size_t i=0;i<frame.count;++i){const size_t n=(frame.packets[i].size+FragmentPayloadBytes-1)/FragmentPayloadBytes;if(n>UINT16_MAX){error.store(WSAEMSGSIZE);break;}fragmentCounts[i]=uint16_t(n);}
+   fragmentCounts.resize(frame.count);size_t codecBytes=0;
+   for(size_t i=0;i<frame.count;++i){codecBytes+=frame.packets[i].size;const size_t n=(frame.packets[i].size+FragmentPayloadBytes-1)/FragmentPayloadBytes;if(n>UINT16_MAX){error.store(WSAEMSGSIZE);break;}fragmentCounts[i]=uint16_t(n);}
    BuildFrameDatagramSchedule(fragmentCounts,useFec,interleaveFec,parts);
    for(const auto&part:parts) {
      if(error.load())break;
@@ -285,11 +290,24 @@ class DatagramSender {
      WSABUF single{};
      if(contiguous){uint8_t* bytes=wire.data()+slotIndex*MaxDatagramBytes;size_t sealed=videoCrypto.Seal(&header,sizeof(header),payload,length,bytes);single={ULONG(sealed),reinterpret_cast<char*>(bytes)};}
      if(pacingMbps>0){
-      // Do not submit a whole catch-up burst after a scheduler stall. Space
-      // individual datagrams on the wire budget, without a receiver buffer.
-      while(Clock::now()<nextDatagram)YieldProcessor();
+      // Keep the average on the wire budget. One datagram lasts about 13 us
+      // at 900 Mbps, too short to sleep, and spinning between datagrams held
+      // a core for the whole send. Sleep a little past the schedule instead
+      // and send the datagrams that became due back to back: the link is
+      // only slightly faster than the budget, so the receiver sees the same
+      // stream. After a scheduler stall at most PacingCatchUp is made up.
+      auto now=Clock::now();
+      if(now<nextDatagram){
+       if(pacingTimer){
+        LARGE_INTEGER due{};due.QuadPart=-std::max<int64_t>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(nextDatagram-now+PacingBatch).count()/100);
+        if(!SetWaitableTimer(pacingTimer,&due,0,nullptr,nullptr,FALSE)||WaitForSingleObject(pacingTimer,INFINITE)!=WAIT_OBJECT_0){CloseHandle(pacingTimer);pacingTimer=nullptr;}
+       }
+       while(Clock::now()<nextDatagram)YieldProcessor();
+       now=Clock::now();
+      }
+      if(now-nextDatagram>PacingCatchUp)nextDatagram=now-PacingCatchUp;
       const size_t wireBytes=(contiguous?single.len:sizeof(slot.header)+length)+28+38;
-      nextDatagram=Clock::now()+std::chrono::nanoseconds(int64_t(double(wireBytes)*8000.0/pacingMbps));
+      nextDatagram+=std::chrono::nanoseconds(int64_t(double(wireBytes)*8000.0/pacingMbps));
      }
      if(trace->Enabled()){lastSubmit=StageUtcUs();if(!firstSubmit)firstSubmit=lastSubmit;}
      const auto callBegin=Clock::now();
@@ -323,16 +341,21 @@ class DatagramSender {
     }
    }
    flight->first=firstSubmit;flight->last=lastSubmit;flight->bytes=bytes;flight->closed=true;
-   {std::lock_guard<std::mutex>lock(metricsMutex);submitSamples.push_back(std::chrono::duration<double,std::milli>(Clock::now()-begin).count());callSamples.push_back(callMax);slotSamples.push_back(slotMax);prepareSamples.push_back(prepareMax);}
+   const double submitMs=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+   {std::lock_guard<std::mutex>lock(metricsMutex);submitSamples.push_back(submitMs);callSamples.push_back(callMax);slotSamples.push_back(slotMax);prepareSamples.push_back(prepareMax);}
    if(!pipeline)for(auto &slot:slots)finish(slot);
    else collect(0);
    if(error.load())break;
+   {std::lock_guard<std::mutex>lock(metricsMutex);loadSamples.push_back({codecBytes,pipeline?submitMs:std::chrono::duration<double,std::milli>(Clock::now()-begin).count()});}
    completeFlight(flight);
   }
   for(auto &slot:slots){finish(slot);if(slot.overlap.hEvent)WSACloseEvent(slot.overlap.hEvent);}
-  wakePort.store(nullptr);if(completionPort)CloseHandle(completionPort);
+  wakePort.store(nullptr);if(completionPort)CloseHandle(completionPort);if(pacingTimer)CloseHandle(pacingTimer);
  }
 public:
+ static constexpr size_t MaxReplacedFrames=256;
+ // Ids of the frames that a newer one replaced before they were sent.
+ void TakeReplaced(std::vector<uint32_t>&ids){ids.clear();std::lock_guard<std::mutex> lock(mutex);ids.swap(replacedFrames);}
  bool WaitForCapacity(std::chrono::nanoseconds timeout){
   std::unique_lock<std::mutex> lock(mutex);
   if(!available)return false;
@@ -352,11 +375,12 @@ public:
    if(previousPublish!=Clock::time_point{})publishIntervals.push_back(std::chrono::duration<double,std::milli>(now-previousPublish).count());
    if(available)overwriteAges.push_back(std::chrono::duration<double,std::milli>(now-pending.published).count());
   }
-  previousPublish=now;if(available)droppedFrames.fetch_add(1);pending.published=now;
+  previousPublish=now;if(available){droppedFrames.fetch_add(1);if(replacedFrames.size()<MaxReplacedFrames)replacedFrames.push_back(pending.id);}pending.published=now;
   bytes.swap(pending.bytes);packets.swap(pending.packets);pending.count=count;pending.id=id;pending.magic=magic;pending.utc=utc;pending.started=started;pending.stages=stages;pending.stages.published=trace->Enabled()?StageUtcUs():0;available=true;ready.notify_one();
   if(HANDLE port=wakePort.load())PostQueuedCompletionStatus(port,0,1,nullptr);
  }
  void Samples(std::vector<double>&send,std::vector<double>&total,std::vector<double>&submit,std::vector<double>&calls,std::vector<double>&slots,std::vector<double>&prepare){std::lock_guard<std::mutex> lock(metricsMutex);send.swap(sendSamples);total.swap(totalSamples);submit.swap(submitSamples);calls.swap(callSamples);slots.swap(slotSamples);prepare.swap(prepareSamples);}
+ void LoadSamples(std::vector<SendLoadSample>&load){load.clear();std::lock_guard<std::mutex> lock(metricsMutex);load.swap(loadSamples);}
  void QueueSamples(std::vector<double>&intervals,std::vector<double>&ages){std::lock_guard<std::mutex> lock(metricsMutex);intervals.swap(publishIntervals);ages.swap(overwriteAges);}
  void Stop(){ {std::lock_guard<std::mutex> lock(mutex);stopping=true;}ready.notify_one();capacityReady.notify_all();if(HANDLE port=wakePort.load())PostQueuedCompletionStatus(port,0,1,nullptr);if(worker.joinable())worker.join(); }
  ~DatagramSender(){Stop();}
@@ -443,6 +467,8 @@ int wmain(int argc, wchar_t **argv)
  std::wstring sendBindHost;
  bool sendDeadlineControl=true;
  bool partialFrames=false;
+ int qualityFloor=0;
+ bool encodePipeline=true;
  bool captureOnUpdate=false;
  bool clientCursor=false;
 	bool captureRequested = false;
@@ -500,6 +526,8 @@ int wmain(int argc, wchar_t **argv)
   else if (std::wstring(argv[i]) == L"--send-bind-host" && i+1<argc)sendBindHost=argv[++i];
   else if (std::wstring(argv[i]) == L"--no-send-deadline-control") sendDeadlineControl=false;
   else if (std::wstring(argv[i]) == L"--partial-frames") partialFrames=true;
+  else if (std::wstring(argv[i]) == L"--quality-floor" && i+1<argc) qualityFloor=_wtoi(argv[++i]);
+  else if (std::wstring(argv[i]) == L"--no-encode-pipeline") encodePipeline=false;
   else if (std::wstring(argv[i]) == L"--capture-on-update") captureOnUpdate=true;
   else if (std::wstring(argv[i]) == L"--client-cursor") clientCursor=true;
 		else { std::fprintf(stderr, "invalid arguments\n"); return 1; }
@@ -649,7 +677,7 @@ int wmain(int argc, wchar_t **argv)
   SOCKET cursorSocket=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
   sockaddr_in local{};local.sin_family=AF_INET;
   if(cursorSocket==INVALID_SOCKET||(!sendBindHost.empty()&&(InetPtonW(AF_INET,sendBindHost.c_str(),&local.sin_addr)!=1||bind(cursorSocket,reinterpret_cast<sockaddr*>(&local),sizeof(local))))){std::fprintf(stderr,"Cursor socket failed: %d\n",WSAGetLastError());return 1;}
-  remoteCursor.reset(new RemoteCursorSender<CursorSeal>(cursorSocket,remote,od.DesktopCoordinates,
+  remoteCursor.reset(new RemoteCursorSender<CursorSeal>(cursorSocket,remote,od.DesktopCoordinates,od.Monitor,
    [](const void*h,size_t hn,const void*p,size_t pn,unsigned char*out){return videoCrypto.Seal(h,hn,p,pn,out);}));
  }
 	if (FAILED(d3dDevice->CreateTexture2D(&textureDesc, nullptr, &texture)))
@@ -733,15 +761,22 @@ int wmain(int argc, wchar_t **argv)
  // with crop_rect by a cached encoder per size class. Anything that fits no
  // class, lacks damage metadata or follows a sender-queue drop is a full frame.
  if(partialFrames&&!duplication){std::fprintf(stderr,"--partial-frames requires desktop capture\n");return 1;}
- struct PartialEncoder{int w=0,h=0;pyrowave_encoder encoder=nullptr;};
- std::vector<PartialEncoder> partialEncoders;
- auto partialEncoderFor=[&](int w,int h)->pyrowave_encoder{
-  for(auto&e:partialEncoders)if(e.w==w&&e.h==h)return e.encoder;
+ // An encoder holds one frame until its bitstream has been read back, so a
+ // size gets a second instance when the next frame of that size is submitted
+ // while the previous one is still on the GPU (see the encode pipeline below).
+ // The deque keeps the slots, and their busy flags, at stable addresses.
+ struct EncoderSlot{int w=0,h=0;pyrowave_encoder encoder=nullptr;std::atomic<bool> busy{false};};
+ std::deque<EncoderSlot> partialEncoders,fullEncoders;
+ fullEncoders.emplace_back();fullEncoders.back().w=Width;fullEncoders.back().h=Height;fullEncoders.back().encoder=encoder;
+ auto encoderSlotFor=[&](std::deque<EncoderSlot>&slots,int w,int h)->EncoderSlot*{
+  int same=0;
+  for(auto&e:slots)if(e.w==w&&e.h==h){if(!e.busy.load())return &e;++same;}
+  if(same>=2)return nullptr;
   pyrowave_encoder_create_info info=encoderInfo;info.width=w;info.height=h;pyrowave_encoder created=nullptr;
   const auto createStart=Clock::now();
-  if(!check(pyrowave_encoder_create(&info,&created),"create partial encoder"))return nullptr;
-  std::fprintf(stderr,"Partial encoder %dx%d created in %.1f ms\n",w,h,std::chrono::duration<double,std::milli>(Clock::now()-createStart).count());
-  partialEncoders.push_back({w,h,created});return created;
+  if(!check(pyrowave_encoder_create(&info,&created),"create encoder"))return nullptr;
+  std::fprintf(stderr,"Encoder %dx%d #%d created in %.1f ms\n",w,h,same+1,std::chrono::duration<double,std::milli>(Clock::now()-createStart).count());
+  slots.emplace_back();slots.back().w=w;slots.back().h=h;slots.back().encoder=created;return &slots.back();
  };
  // The engine copies every block named in the GPU-written block table without bounds checks
  // (its asserts are compiled out of release builds), so one corrupt entry becomes a wild memcpy
@@ -764,7 +799,9 @@ int wmain(int argc, wchar_t **argv)
   return false;
  };
  // Full-width strips (scrolling rows, wide animations) get their own class.
- const int PartialWidths[]={256,512,768,1024,1536,2048,Width},PartialHeights[]={128,256,384,512,640,768,896,1024};
+ // The tall classes cover a browser or document content area, which is
+ // repainted as one rectangle a little shorter than the output.
+ const int PartialWidths[]={256,512,768,1024,1536,2048,2304,Width},PartialHeights[]={128,256,384,512,640,768,896,1024,1152,1280,Height};
  auto unite=[](RECT&into,bool&valid,const RECT&r){
   if(r.right<=r.left||r.bottom<=r.top)return;
   if(!valid){into=r;valid=true;return;}
@@ -778,18 +815,39 @@ int wmain(int argc, wchar_t **argv)
  // blocks this thread on the GPU readback (several ms behind a game), during
  // which a real desktop update cannot be captured. Valid until the next
  // successful capture changes the snapshot.
+ // The cache belongs to the encode pipeline thread; snapshotGeneration names
+ // the captured snapshot it was encoded from.
  std::vector<uint8_t> keepAliveBytes;std::vector<pyrowave_packet> keepAlivePackets;VkRect2D keepAliveCrop{};bool keepAliveCached=false;
+ uint64_t keepAliveGeneration=0,snapshotGeneration=0;
  uint64_t keepAliveReused=0,pointerOnlyUpdates=0;
+ std::vector<double> livePipelineWaitMs;uint64_t pipelineOverlaps=0;
  // A lost partial frame can only leave stale pixels inside its own damage, so
  // the once-a-second repair resends the union of the damage since the last
  // repair instead of the whole output. A full frame occupies the link for a
  // whole frame time and delays every update behind it; it remains as a slower
  // backstop for a receiver that lost its canvas.
  RECT refreshRegion{};bool refreshRegionValid=false;uint64_t refreshSinceFrame=0,repairFrames=0;
- uint64_t lastFullFrame=0,lastSenderDrops=0;
- // Kind of the last two published frames, newest first, and whether the
- // previous encode already observed a send-mailbox drop.
- bool publishedPartial[2]{};bool previousEncodeSawDrop=false;
+ // Everything encoded at the motion budget is resent in fine detail once it
+ // has been still for a moment, one strip per frame that carries no new
+ // damage. A single large frame would delay the first update after a short
+ // pause, such as between two notches of the mouse wheel. The strips repair
+ // lost damage as well, so nothing else is resent while the picture is still.
+ constexpr int DetailStripHeight=128;
+ const int detailStripCount=std::min(32,(Height+DetailStripHeight-1)/DetailStripHeight);
+ auto detailStripTop=[&](int i){return std::max(0,std::min(i*DetailStripHeight,Height-DetailStripHeight));};
+ // unconfirmed: sent once and possibly lost; confirming: being sent again.
+ uint32_t detailStrips=0,unconfirmedStrips=0,confirmingStrips=0;uint64_t detailTouched[32]{},lastDamageFrame=0,detailStripFrames=0;
+ // Damage since the last slow repair, which covers a repair that was lost
+ // itself. Resending the whole output for that softened text that had not
+ // changed at all.
+ RECT staleRegion{};bool staleRegionValid=false;uint64_t lastStaleRepair=0;
+ uint64_t lastFullFrame=0;
+ // Region of each recent frame, by frame number. A frame replaced in the send
+ // mailbox never left, so the next frame must cover its region again. Sending
+ // a full frame for that instead lengthened the queue exactly while the link
+ // was stalled, and one stall cascaded into dozens of full frames.
+ struct SentRegion{uint64_t frame=UINT64_MAX;bool full=false;RECT region{};};
+ SentRegion sentRegions[64];std::vector<uint32_t> replacedFrames;
  uint64_t totalPartialFrames=0,totalFullFrames=0;std::vector<double> livePartialArea;
  // Why a full frame was sent: no damage metadata, periodic refresh, sender drop, or damage too large.
  uint64_t fullUnknown=0,fullPeriodic=0,fullDropped=0,fullLarge=0,damageWithoutMetadata=0;std::vector<double> liveDamageArea;
@@ -819,7 +877,26 @@ int wmain(int argc, wchar_t **argv)
 	if(sendPacingMbps>0&&(udpSegmented||sendRio)){std::fprintf(stderr,"Datagram pacing requires the normal IOCP transport\n");return 1;}
 	if (udp != INVALID_SOCKET) networkSender.reset(new DatagramSender(udp, remote, bitstream.size(), packets.size(),sendWindow,udpSegmented,sendIocp,sendRio,fec,sendInterleaved,sendPacingMbps,sendContiguous,sendConnected,sendPipelined,sendSkipImmediate,&stageTrace));
 	pyrowave_rate_control rate = { maxFrameBytes };
- size_t sendDeadlineBudget=maxFrameBytes;double sendMedianMs=0;
+ // A frame is displayed only after its last datagram arrives, so the time it
+ // spends on the wire is latency. Bound it by 10 ms at low frame rates:
+ // filling a whole 60 FPS period (14 ms, 600+ Mbps) added that much delay to
+ // busy desktops and left no margin, so frames were dropped, while the 165 FPS
+ // period (6 ms, ~200 KB frames) made small text visibly blurry at 60 FPS.
+ double sendLimitCapMs=10.0;
+ {wchar_t text[32]{};DWORD n=GetEnvironmentVariableW(L"SIDEWAVE_SEND_LIMIT_MS",text,32);if(n&&n<32){const double v=_wtof(text);if(std::isfinite(v)&&v>=3.0&&v<=20.0)sendLimitCapMs=v;}}
+ const double sendLimitMs=std::min(1000.0/CaptureFps,sendLimitCapMs);
+ // Never exceed what the paced link carries in three quarters of the limit: the
+ // rest absorbs scheduling jitter, so ordinary seconds need no correction.
+ size_t sendBudgetCeiling=size_t(maxFrameBytes*(sendLimitMs*CaptureFps/1000.0)),sendBudgetStart=size_t(maxFrameBytes*(sendLimitMs*0.80*CaptureFps/1000.0));
+ double pacedMsPerByte=0;
+ if(sendPacingMbps>0){
+  const size_t paced=PacedFrameBytes(sendPacingMbps,sendLimitMs*0.75,FragmentPayloadBytes,sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38,packetBoundary,fec);
+  pacedMsPerByte=sendLimitMs*0.75/double(paced);sendBudgetCeiling=std::min(sendBudgetCeiling,paced);
+ }
+ SendBudgetControl sendBudget(sendBudgetStart,sendBudgetCeiling,sendLimitMs,pacedMsPerByte);std::vector<SendLoadSample> liveLoadSamples;
+ size_t sendDeadlineBudget=sendDeadlineControl?sendBudget.Budget():maxFrameBytes;double sendMedianMs=0;
+ // Bytes for a whole output at the quality that a small changing region gets.
+ const double detailFrameBytes=double(Width)*Height*(chroma444?0.45:0.30);
  const double wireBytesPerFrame=linkBudgetMbps>0?linkBudgetMbps*1000000.0/8.0/CaptureFps:0;
  double lastEstimatedWireMbps=0;
 	uint64_t timeline = 0;
@@ -854,21 +931,12 @@ int wmain(int argc, wchar_t **argv)
 		if(networkSender){liveUdpFrames=networkSender->sentFrames.exchange(0);liveUdpBytes=networkSender->sentBytes.exchange(0);networkSender->Samples(liveSendMs,liveFrameToUdpMs,liveSubmitMs,liveCallMs,liveSlotMs,livePrepareMs);}
   if(networkSender)networkSender->QueueSamples(livePublishIntervals,liveOverwriteAges);
   sendMedianMs=percentile(liveSendMs,0.5);
-  if(sendDeadlineControl&&networkSender&&!liveSendMs.empty()){
-   const double periodMs=1000.0/CaptureFps;
-   // Fixed cadence needs headroom for slower frames, not just the median.
-   // The 90th percentile still ignores isolated stalls. Adapt frame quality,
-   // never the selected FPS, to keep the bounded mailbox from overwriting.
-   const auto& deadlineSamples=(sendPipelined&&sendIocp&&sendContiguous&&!udpSegmented&&!sendRio)?liveSubmitMs:liveSendMs;
-   // Judge the send time at the unscaled budget; otherwise frames shrunk by
-   // receiver-loss scaling send faster and this loop grows the budget back.
-   const double controlSendMs=(constantFrameRate?percentile(deadlineSamples,0.90):percentile(deadlineSamples,0.50))/runtimeBudgetScale.load(std::memory_order_relaxed);
-   if(controlSendMs>periodMs*0.95){
-    size_t activeBudget=std::min(sendDeadlineBudget,size_t(rate.maximum_bitstream_size));
-    sendDeadlineBudget=std::max<size_t>(65536,size_t(activeBudget*std::max(0.90,periodMs*0.90/controlSendMs)))&~size_t(3);
-   }else if(controlSendMs<periodMs*0.80&&sendDeadlineBudget<maxFrameBytes){
-    sendDeadlineBudget=std::min(maxFrameBytes,sendDeadlineBudget+std::max<size_t>(256,sendDeadlineBudget/40))&~size_t(3);
-   }
+  if(sendDeadlineControl&&networkSender){
+   // Adapt frame quality, never the selected FPS, to keep the bounded mailbox
+   // from overwriting. Samples carry the real frame size, so receiver-loss
+   // scaling cannot make this control grow the budget back.
+   networkSender->LoadSamples(liveLoadSamples);
+   sendBudget.Observe(liveLoadSamples,rate.maximum_bitstream_size);sendDeadlineBudget=sendBudget.Budget();
    rate.maximum_bitstream_size=std::min(size_t(rate.maximum_bitstream_size),sendDeadlineBudget);
   }
 		char json[8192];
@@ -929,9 +997,13 @@ int wmain(int argc, wchar_t **argv)
   }
   if(length>1&&length<int(sizeof(json))){
    length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"keepalive_reused_total\":%llu,\"pointer_only_updates_total\":%llu,\"repair_frames_total\":%llu}\n",(unsigned long long)keepAliveReused,(unsigned long long)pointerOnlyUpdates,(unsigned long long)repairFrames);
+   length+=std::snprintf(json+length,sizeof(json)-length,",\"keepalive_reused_total\":%llu,\"pointer_only_updates_total\":%llu,\"repair_frames_total\":%llu,\"detail_strips_total\":%llu}\n",(unsigned long long)keepAliveReused,(unsigned long long)pointerOnlyUpdates,(unsigned long long)repairFrames,(unsigned long long)detailStripFrames);
   }
-  livePartialArea.clear();liveDamageArea.clear();
+  if(length>1&&length<int(sizeof(json))){
+   length-=2;
+   length+=std::snprintf(json+length,sizeof(json)-length,",\"encode_pipeline\":%s,\"encode_pipeline_wait_p95_ms\":%.3f,\"encode_pipeline_overlaps_total\":%llu,\"full_encoders\":%llu}\n",encodePipeline?"true":"false",percentile(livePipelineWaitMs,0.95),(unsigned long long)pipelineOverlaps,(unsigned long long)fullEncoders.size());
+  }
+  livePartialArea.clear();liveDamageArea.clear();livePipelineWaitMs.clear();
 		if(length>0&&length<int(sizeof(json)))liveStatsWriter.Publish(json,size_t(length));
   liveEncodedBytes.clear();
 		liveCaptureFrames = liveCaptureTimeouts = liveUdpFrames = liveUdpBytes = 0;liveRepeatedFrames=0;
@@ -942,6 +1014,135 @@ int wmain(int argc, wchar_t **argv)
 		liveReportStart = now;
   if(stageTrace.Enabled())pyrowave_device_report_performance_stats(device,StageProfileMessage,&stageTrace,false);
 	};
+ // Encode pipeline. The GPU finishes an encode only after the work it was
+ // already running, several ms when a game renders on it. Waiting for that
+ // on the capture thread kept it from acquiring the next desktop update, so
+ // readback, packetizing and publishing of a submitted frame run on this
+ // thread while capture continues. Frames are published in submission order;
+ // at most two are in flight, each on its own encoder instance. The results
+ // return to the capture thread, which still owns the rate control.
+ struct EncodeJob{EncoderSlot*slot=nullptr;bool partial=false,keepAlive=false,reuse=false,publish=false,measured=false;VkRect2D crop{};uint64_t generation=0;uint32_t id=0;uint64_t utc=0;Clock::time_point frameStart,sourceStart;SenderStageTimes stages;double budgetScale=1.0;};
+ struct EncodeResult{bool partial=false,usable=true,reuse=false,measured=false;uint64_t frameBytes=0,wireBytes=0;double budgetScale=1.0,readbackMs=0,packetizeMs=0,cpuPacketizeMs=0,frameMs=0,sourceMs=0;};
+ std::mutex pipelineMutex;std::condition_variable pipelineWork,pipelineDone;
+ std::deque<EncodeJob> pipelineJobs;std::vector<EncodeResult> pipelineResults;size_t pipelineInFlight=0;bool pipelineStopping=false;int pipelineError=0;
+ auto runPipeline=[&]{
+  uint64_t rejected=0;
+  for(;;){
+   EncodeJob job;
+   {std::unique_lock<std::mutex> lock(pipelineMutex);pipelineWork.wait(lock,[&]{return pipelineStopping||!pipelineJobs.empty();});
+    if(pipelineJobs.empty())return;
+    job=pipelineJobs.front();pipelineJobs.pop_front();}
+   EncodeResult result;result.partial=job.partial;result.reuse=job.reuse;result.measured=job.measured;result.budgetScale=job.budgetScale;
+   size_t packetCount=0;int failure=0;
+   if(job.reuse){
+    // The snapshot has not changed since this keep-alive was encoded; the
+    // receiver decodes every frame independently, so the same bytes are valid.
+    if(keepAliveCached&&keepAliveBytes.size()<=bitstream.size()&&keepAlivePackets.size()<=packets.size()){
+     std::memcpy(bitstream.data(),keepAliveBytes.data(),keepAliveBytes.size());
+     std::copy(keepAlivePackets.begin(),keepAlivePackets.end(),packets.begin());
+     packetCount=keepAlivePackets.size();
+    }
+   }else{
+    const auto readbackStart=Clock::now();
+    const void* mappedBitstream=nullptr;const void* mappedMetadata=nullptr;size_t mappedSize=0,metadataSize=0;
+    if(!check(pyrowave_encoder_get_mapped_raw_bitstream(job.slot->encoder,&mappedBitstream,&mappedSize,&mappedMetadata,&metadataSize),"wait for encoded GPU frame"))failure=15;
+    const auto readbackEnd=Clock::now();
+    if(stageTrace.Enabled())job.stages.t2=StageUtcUs();
+    // Partial frames reserve packet 0 and 16 bytes for the region descriptor.
+    const size_t descriptorBytes=job.partial?16:0,firstPacket=job.partial?1:0;
+    char tableProblem[192]={};
+    if(!failure){
+     result.usable=!blockTableProblem(mappedMetadata,metadataSize,mappedSize,bitstream.size()-descriptorBytes,tableProblem,sizeof(tableProblem));
+     if(result.usable){
+      if(!check(pyrowave_encoder_compute_num_packets(job.slot->encoder,packetBoundary,&packetCount),"compute packet count"))failure=15;
+      // An impossible packet count is the same corrupt block table seen from another side.
+      else if(packetCount+1>packets.size()){
+       std::snprintf(tableProblem,sizeof(tableProblem),"packet count %zu exceeds provisioned capacity %zu",packetCount,packets.size());
+       result.usable=false;
+      }
+     }
+    }
+    if(failure){result.usable=false;packetCount=0;}
+    else if(!result.usable){
+     // Drop the frame and resynchronise with a full one instead of copying wild memory.
+     ++rejected;
+     if(rejected<=10||rejected%100==0)
+      std::fprintf(stderr,"Rejected corrupt encoder output #%llu: %s (partial=%d crop=%ux%u)\n",(unsigned long long)rejected,tableProblem,job.partial?1:0,job.partial?job.crop.extent.width:0u,job.partial?job.crop.extent.height:0u);
+     packetCount=0;
+    }
+    else if(!check(pyrowave_encoder_packetize(job.slot->encoder,packets.data()+firstPacket,packetBoundary,&packetCount,
+                                              bitstream.data()+descriptorBytes,bitstream.size()-descriptorBytes),"packetize GPU frame")){failure=17;result.usable=false;packetCount=0;}
+    else if(job.partial){
+     const uint16_t descriptor[4]={uint16_t(job.crop.offset.x),uint16_t(job.crop.offset.y),uint16_t(job.crop.extent.width),uint16_t(job.crop.extent.height)};
+     std::memcpy(bitstream.data(),descriptor,sizeof(descriptor));
+     for(size_t i=1;i<=packetCount;++i)packets[i].offset+=descriptorBytes;
+     packets[0]={0,sizeof(descriptor)};++packetCount;
+    }
+    const auto packetizeEnd=Clock::now();
+    result.readbackMs=std::chrono::duration<double,std::milli>(readbackEnd-readbackStart).count();
+    result.packetizeMs=std::chrono::duration<double,std::milli>(packetizeEnd-readbackStart).count();
+    result.cpuPacketizeMs=std::chrono::duration<double,std::milli>(packetizeEnd-readbackEnd).count();
+    if(job.keepAlive&&job.partial&&result.usable){
+     size_t used=0;for(size_t i=0;i<packetCount;++i)used=std::max(used,size_t(packets[i].offset)+size_t(packets[i].size));
+     if(used<=bitstream.size()){
+      keepAliveBytes.assign(bitstream.begin(),bitstream.begin()+used);keepAlivePackets.assign(packets.begin(),packets.begin()+packetCount);
+      std::lock_guard<std::mutex> lock(pipelineMutex);keepAliveCrop=job.crop;keepAliveGeneration=job.generation;keepAliveCached=true;
+     }
+    }
+   }
+   for(size_t i=0;i<packetCount;++i)result.frameBytes+=packets[i].size;
+   if(stageTrace.Enabled())job.stages.packetized=StageUtcUs();
+   // Include encryption, IPv4/UDP and Ethernet framing/IFG in the link budget.
+   for(size_t i=0;i<packetCount;++i){
+    const uint64_t fragments=(packets[i].size+FragmentPayloadBytes-1)/FragmentPayloadBytes;
+    result.wireBytes+=((udpSegmented||sendRio)?fragments*FragmentPayloadBytes:packets[i].size)+fragments*(sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38);
+    if(fec)result.wireBytes+=FragmentPayloadBytes+sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38;
+   }
+   if(job.publish&&result.usable&&packetCount){
+    if(packetCount>UINT16_MAX){std::fprintf(stderr,"packet count overflow\n");failure=21;}
+    else networkSender->Publish(bitstream,packets,packetCount,job.id,job.utc,job.sourceStart,job.stages,job.partial?PartialDatagramMagic:FullDatagramMagic);
+   }
+   const auto finished=Clock::now();
+   result.frameMs=std::chrono::duration<double,std::milli>(finished-job.frameStart).count();
+   result.sourceMs=std::chrono::duration<double,std::milli>(finished-job.sourceStart).count();
+   {std::lock_guard<std::mutex> lock(pipelineMutex);
+    if(failure&&!pipelineError)pipelineError=failure;
+    if(job.slot)job.slot->busy.store(false);
+    pipelineResults.push_back(result);--pipelineInFlight;}
+   pipelineDone.notify_all();
+  }
+ };
+ auto waitPipeline=[&](size_t allowed){std::unique_lock<std::mutex> lock(pipelineMutex);pipelineDone.wait(lock,[&]{return pipelineInFlight<=allowed;});};
+ std::vector<EncodeResult> finishedFrames;
+ auto drainPipeline=[&]{
+  {std::lock_guard<std::mutex> lock(pipelineMutex);finishedFrames.swap(pipelineResults);}
+  for(const auto&r:finishedFrames){
+   if(!r.reuse){liveGpuReadbackMs.push_back(r.readbackMs);livePacketizeMs.push_back(r.packetizeMs);liveCpuPacketizeMs.push_back(r.cpuPacketizeMs);}
+   if(!r.usable){++rejectedFrames;damageUnknown=true;}
+   ++totalEncodedFrames;totalEncodedBytes+=r.frameBytes;liveEncodedBytes.push_back(double(r.frameBytes));
+   // Quality changes to fit the link; the capture FPS target never changes here.
+   if(!r.partial)lastEstimatedWireMbps=double(r.wireBytes)*8.0*CaptureFps/1000000.0;
+   // Compare at the unscaled budget so receiver-loss scaling is not undone here.
+   const double unscaledWireBytes=double(r.wireBytes)/r.budgetScale;
+   if(wireBytesPerFrame>0&&!r.partial&&r.usable){
+    if(unscaledWireBytes>wireBytesPerFrame*1.01)
+     rate.maximum_bitstream_size=std::max<size_t>(65536,size_t(double(rate.maximum_bitstream_size)*wireBytesPerFrame/unscaledWireBytes*0.99))&~size_t(3);
+    else if(unscaledWireBytes<wireBytesPerFrame*0.98&&rate.maximum_bitstream_size<std::min(maxFrameBytes,sendDeadlineBudget))
+     rate.maximum_bitstream_size=std::min(std::min(maxFrameBytes,sendDeadlineBudget),rate.maximum_bitstream_size+std::max<size_t>(256,rate.maximum_bitstream_size/200))&~size_t(3);
+   }
+   if(!networkSender)liveFrameToUdpMs.push_back(r.frameMs);
+   if(r.measured){packetizeMs.push_back(r.packetizeMs);totalMs.push_back(r.sourceMs);packetBytes+=r.frameBytes;++measuredFrames;}
+  }
+  finishedFrames.clear();
+ };
+ // Declared after everything the thread uses: an early return joins it first.
+ struct PipelineThread{
+  std::thread thread;std::mutex&mutex;std::condition_variable&work;bool&stopping;
+  PipelineThread(std::mutex&m,std::condition_variable&w,bool&s):mutex(m),work(w),stopping(s){}
+  void Stop(){if(!thread.joinable())return;{std::lock_guard<std::mutex> lock(mutex);stopping=true;}work.notify_all();thread.join();}
+  ~PipelineThread(){Stop();}
+ } pipelineThread(pipelineMutex,pipelineWork,pipelineStopping);
+ pipelineThread.thread=std::thread(runPipeline);
 	const uint64_t totalFrames = measureSeconds > 0 ? uint64_t(Fps) * uint64_t(WarmupSeconds + measureSeconds) : UINT64_MAX;
 	// DWM may compose this virtual output at another monitor's refresh rate.
 	// Lower profiles must limit real capture/encode work, not just set a mode.
@@ -961,16 +1162,21 @@ int wmain(int argc, wchar_t **argv)
 	auto lastCaptureStart = Clock::time_point{};
 	for (uint64_t frame = 0; frame < totalFrames && (!duplication || Clock::now() < end); ++frame)
 	{
+		drainPipeline();
 		writeLiveStats();
 		if(networkSender&&networkSender->error.load()){std::fprintf(stderr,"UDP send failed: %d\n",networkSender->error.load());return 22;}
+  {int failed=0;{std::lock_guard<std::mutex> lock(pipelineMutex);failed=pipelineError;}if(failed)return failed;}
 		const auto pacingBegin=Clock::now();
   // Update-driven cadence: wait inside AcquireNextFrame until the deadline, so
   // a desktop update is captured immediately instead of at the next fixed
   // phase; the deadline still sends a repeated snapshot to keep the FPS.
   const bool updateDriven=captureOnUpdate&&constantFrameRate&&haveDesktopFrame&&duplication;
   // Pointer-only updates can arrive at the mouse polling rate; keep at least
-  // 0.8 of the frame period between captures so the rate stays bounded.
-  const auto earliestCapture=lastCaptureStart+capturePeriod*4/5;
+  // 0.95 of the frame period between captures so the rate stays bounded.
+  // A desktop that updates faster than the target (DWM may compose this
+  // output at another monitor's rate) is then sent at most 5% above it; 0.8
+  // allowed 25%, which overran the per-frame wire budget and dropped frames.
+  const auto earliestCapture=lastCaptureStart+capturePeriod*19/20;
   if (limitCapture && updateDriven && earliestCapture > Clock::now())
   {
    LARGE_INTEGER due{};
@@ -1061,6 +1267,12 @@ int wmain(int argc, wchar_t **argv)
 				const double ageMs = std::max(0.0, double(qpcNow.QuadPart - sourceUpdated.QuadPart) * 1000.0 / qpcFrequency.QuadPart);
     captureUtcMs = UtcMs() - uint64_t(ageMs);sourceStart = Clock::now() - std::chrono::nanoseconds(int64_t(ageMs * 1000000.0));
 				liveSourceAgeMs.push_back(ageMs);
+    // Space from when this capture was due, not from when this thread got
+    // to it: the update itself, or the earliest allowed time if it arrived
+    // before that. A late wake-up (encode or GPU readback of the previous
+    // frame) would otherwise push the next update of a desktop refreshing
+    // exactly at the target rate behind the spacing, frame after frame.
+    if(SUCCEEDED(acquireResult)&&updateDriven)lastCaptureStart=std::min(copyStart,std::max(earliestCapture,sourceStart));
     if(stageTrace.Enabled())stages.source=StageUtcUs()-uint64_t(ageMs*1000.0);
 			}
    if(remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&haveDesktopFrame){captureUtcMs=lastDesktopUtcMs;sourceStart=lastDesktopSourceStart;}
@@ -1068,7 +1280,7 @@ int wmain(int argc, wchar_t **argv)
 			ComPtr<ID3D11Texture2D> desktopTexture;
 			if (FAILED(desktopResource.As(&desktopTexture)))
 				return 20;
-			d3dContext->CopyResource(texture.Get(), desktopTexture.Get());keepAliveCached=false;
+			d3dContext->CopyResource(texture.Get(), desktopTexture.Get());++snapshotGeneration;
 			if(remoteCursor)remoteCursor->UpdateShape(duplication.Get(),captureInfo);
 			else desktopPointer.Draw(d3dDevice.Get(),d3dContext.Get(),duplication.Get(),texture.Get(),captureInfo,Width,Height);
    if(partialFrames){
@@ -1109,175 +1321,165 @@ int wmain(int argc, wchar_t **argv)
 
 		const auto encodeStart = Clock::now();
   if(stageTrace.Enabled())stages.t1=StageUtcUs();
-  pyrowave_encoder frameEncoder=encoder;pyrowave_rate_control frameRate=rate;
+  // At most one earlier frame may still be on the GPU when this one is
+  // submitted; without the pipeline every frame completes before the next.
+  size_t framesInFlight=0;
+  {const auto waitStart=Clock::now();
+   {std::unique_lock<std::mutex> lock(pipelineMutex);pipelineDone.wait(lock,[&]{return pipelineInFlight<(encodePipeline?size_t(2):size_t(1));});framesInFlight=pipelineInFlight;}
+   livePipelineWaitMs.push_back(std::chrono::duration<double,std::milli>(Clock::now()-waitStart).count());}
+  EncoderSlot*frameSlot=nullptr;pyrowave_rate_control frameRate=rate;
   // Receiver-loss scaling shrinks the encoded frame. rate stays the unscaled
   // budget that the link and send-deadline controls below keep adjusting.
   const double budgetScale=runtimeBudgetScale.load(std::memory_order_relaxed);
   frameRate.maximum_bitstream_size=std::max<size_t>(65536,size_t(double(rate.maximum_bitstream_size)*budgetScale))&~size_t(3);
-  VkRect2D crop{};bool partialFrame=false,keepAlive=false;
+  VkRect2D crop{};bool partialFrame=false,keepAlive=false,detailFrame=false;
   if(partialFrames){
-   const uint64_t drops=networkSender?networkSender->droppedFrames.load():0;
-   // A frame replaced in the send mailbox never reached the receiver. The
-   // previous publish overwrote the one before it; when both were partial,
-   // the newer one already resends the lost damage (history below). Forcing
-   // the largest frame then would only lengthen the send queue and cascade
-   // into further drops. A lost full frame or back-to-back drops still
-   // resynchronise with a full frame.
-   const bool sendDropped=drops!=lastSenderDrops;
-   const bool dropNeedsFull=sendDropped&&((!publishedPartial[1]&&publishedPartial[0])||previousEncodeSawDrop);
+   RECT lostRegion{};bool lostRegionValid=false,dropNeedsFull=false;
+   if(networkSender)networkSender->TakeReplaced(replacedFrames);else replacedFrames.clear();
+   if(replacedFrames.size()>=DatagramSender::MaxReplacedFrames)dropNeedsFull=true;
+   const bool fullLeft=std::find(replacedFrames.begin(),replacedFrames.end(),uint32_t(lastFullFrame))==replacedFrames.end();
+   for(const uint32_t id:replacedFrames){
+    if(fullLeft&&int32_t(uint32_t(lastFullFrame)-id)>0)continue; // a later full frame covers it
+    const SentRegion&lost=sentRegions[id%64];
+    if(uint32_t(lost.frame)!=id||lost.full)dropNeedsFull=true;
+    else unite(lostRegion,lostRegionValid,lost.region);
+   }
    if(frameDamageValid){if(!refreshRegionValid)refreshSinceFrame=frame;unite(refreshRegion,refreshRegionValid,frameDamage);}
+   if(frameDamageValid)unite(staleRegion,staleRegionValid,frameDamage);
    // Every second while the stream starts (the first full frame may be lost
-   // before the receiver is ready), every five seconds afterwards.
-   const uint64_t fullInterval=uint64_t(CaptureFps)*(frame<uint64_t(CaptureFps)*5?1:5);
-   bool full=damageUnknown||frame==0||frame-lastFullFrame>=fullInterval||dropNeedsFull;
+   // before the receiver is ready). The receiver keeps its canvas afterwards,
+   // so later ones are a rare backstop and never interrupt a still picture.
+   const bool starting=frame<uint64_t(CaptureFps)*5;
+   const uint64_t fullInterval=uint64_t(CaptureFps)*(starting?1:300);
+   if(frameDamageValid||damageUnknown)lastDamageFrame=frame;
+   const uint64_t settleFrames=std::max<uint64_t>(3,uint64_t(CaptureFps)*3/20);
+   const bool settled=constantFrameRate&&frame-lastDamageFrame>=settleFrames;
+   // A link that cannot carry the normal budget gets proportionally less detail.
+   const double detailBytes=std::max(double(rate.maximum_bitstream_size),detailFrameBytes*(sendDeadlineControl?sendBudget.Headroom():1.0))*budgetScale;
+   bool full=damageUnknown||frame==0||(frame-lastFullFrame>=fullInterval&&(starting||!settled))||dropNeedsFull;
    if(damageUnknown)++fullUnknown;else if(dropNeedsFull)++fullDropped;else if(full)++fullPeriodic;
    if(frameDamageValid)liveDamageArea.push_back(double(frameDamage.right-frameDamage.left)*(frameDamage.bottom-frameDamage.top)/(double(Width)*Height));
-   lastSenderDrops=drops;previousEncodeSawDrop=sendDropped;
    // Resend the previous two frames' damage so one lost partial frame heals.
    RECT region=frameDamage;bool regionValid=frameDamageValid;
    for(int i=0;i<2;++i)if(damageHistoryValid[i])unite(region,regionValid,damageHistory[i]);
+   if(lostRegionValid)unite(region,regionValid,lostRegion);
+   // A picture that stays still for a second gets its strips once more, in
+   // case one of them was lost.
+   if(!detailStrips&&unconfirmedStrips&&settled&&frame-lastDamageFrame>=uint64_t(CaptureFps)){
+    detailStrips=confirmingStrips=unconfirmedStrips;unconfirmedStrips=0;
+   }
+   int detailStrip=-1;
+   if(!full&&constantFrameRate&&!frameDamageValid&&!lostRegionValid)
+    for(int i=0;i<detailStripCount&&detailStrip<0;++i)if((detailStrips>>i&1)&&frame-detailTouched[i]>=settleFrames)detailStrip=i;
+   const bool detail=detailStrip>=0;
    // All damage is resent once more within a second of first appearing.
-   const bool repair=!full&&refreshRegionValid&&frame-refreshSinceFrame>=uint64_t(CaptureFps);
+   const bool repair=!full&&!detail&&!settled&&refreshRegionValid&&frame-refreshSinceFrame>=uint64_t(CaptureFps);
    if(repair){unite(region,regionValid,refreshRegion);++repairFrames;}
+   if(!full&&!detail&&!settled&&staleRegionValid&&frame-lastStaleRepair>=uint64_t(CaptureFps)*5){
+    unite(region,regionValid,staleRegion);staleRegionValid=false;lastStaleRepair=frame;
+   }
+   if(detail){
+    region={0,detailStripTop(detailStrip),Width,std::min(Height,detailStripTop(detailStrip)+DetailStripHeight)};regionValid=true;
+    const uint32_t strip=1u<<detailStrip;detailStrips&=~strip;++detailStripFrames;
+    if(confirmingStrips&strip)confirmingStrips&=~strip;else unconfirmedStrips|=strip;
+    // Every damaged strip has been resent since it last changed.
+    if(!detailStrips)refreshRegionValid=staleRegionValid=false;
+   }
    if(!full){
     if(!regionValid){region={0,0,1,1};regionValid=true;keepAlive=true;} // cadence keep-alive
     const int bw=region.right-region.left,bh=region.bottom-region.top;int cw=0,ch=0;
     for(int w:PartialWidths)if(w>=bw&&w<=Width){cw=w;break;}
     for(int h:PartialHeights)if(h>=bh&&h<=Height){ch=h;break;}
-    // Beyond three quarters of the output a partial frame saves little.
-    if(cw&&ch&&double(cw)*ch<=0.75*double(Width)*Height){
+    // Beyond about four fifths of the output a partial frame saves little.
+    if(cw&&ch&&double(cw)*ch<=0.82*double(Width)*Height){
      const int x=std::max(0,std::min(Width-cw,int(region.left)-(cw-bw)/2))&~1,y=std::max(0,std::min(Height-ch,int(region.top)-(ch-bh)/2))&~1;
-     if(pyrowave_encoder partial=partialEncoderFor(cw,ch)){
-      crop={{x,y},{uint32_t(cw),uint32_t(ch)}};partialFrame=true;frameEncoder=partial;
-      // Same bits per pixel as the current full-frame budget.
-      frameRate.maximum_bitstream_size=std::max<size_t>(16384,size_t(double(rate.maximum_bitstream_size)*budgetScale*cw*ch/(double(Width)*Height)))&~size_t(3);
+     if(EncoderSlot*partial=encoderSlotFor(partialEncoders,cw,ch)){
+      crop={{x,y},{uint32_t(cw),uint32_t(ch)}};partialFrame=true;frameSlot=partial;
+      // At least the bits per pixel of the full-frame budget. A small region
+      // gets full detail while it stays within half the time of a full frame.
+      const double area=double(cw)*ch/(double(Width)*Height),budget=double(rate.maximum_bitstream_size)*budgetScale;
+      const double regionBytes=detail?std::max(16384.0,budget*0.5):std::max(16384.0,std::max(budget*area,std::min(detailBytes*area,budget*0.5)));
+      frameRate.maximum_bitstream_size=size_t(regionBytes)&~size_t(3);detailFrame=detail;
       livePartialArea.push_back(double(cw)*ch/(double(Width)*Height));
      }
     }
     if(!partialFrame)++fullLarge;
    }
    if(partialFrame)++totalPartialFrames;
-   else{++totalFullFrames;lastFullFrame=frame;damageUnknown=false;damageHistoryValid[0]=damageHistoryValid[1]=false;}
+   else{
+    ++totalFullFrames;lastFullFrame=frame;damageUnknown=false;damageHistoryValid[0]=damageHistoryValid[1]=false;
+    staleRegionValid=false;lastStaleRepair=frame;}
+   if(!detail&&!keepAlive)for(int i=0;i<detailStripCount;++i)
+    if(!partialFrame||(crop.offset.y<detailStripTop(i)+DetailStripHeight&&crop.offset.y+int(crop.extent.height)>detailStripTop(i))){
+     const uint32_t strip=1u<<i;detailStrips|=strip;unconfirmedStrips&=~strip;confirmingStrips&=~strip;detailTouched[i]=frame;
+    }
    // This frame's own damage starts the next repair interval: the repair or
    // full frame that carried it can be lost as well.
    if(!partialFrame||repair){refreshRegionValid=frameDamageValid;if(frameDamageValid){refreshRegion=frameDamage;refreshSinceFrame=frame;}}
-   if(partialFrame){damageHistory[1]=damageHistory[0];damageHistoryValid[1]=damageHistoryValid[0];damageHistory[0]=frameDamage;damageHistoryValid[0]=frameDamageValid;}
+   // Damage that needed one of the largest classes is not resent by the next
+   // two frames: that would turn one large update into three. Like a full
+   // frame it is healed by the repair above, or at once by the next frame of
+   // a region that keeps changing.
+   const bool largeDamage=partialFrame&&frameDamageValid&&double(crop.extent.width)*crop.extent.height>0.75*double(Width)*Height&&
+    double(frameDamage.right-frameDamage.left)*(frameDamage.bottom-frameDamage.top)>0.5*double(Width)*Height;
+   if(partialFrame&&!detail){damageHistory[1]=damageHistory[0];damageHistoryValid[1]=damageHistoryValid[0];damageHistory[0]=frameDamage;damageHistoryValid[0]=frameDamageValid&&!largeDamage;}
    frameDamageValid=false;
   }
   scaleInfo.crop_rect=partialFrame?&crop:nullptr;
-		size_t packetCount=0;bool frameUsable=true;
-  auto encodeEnd=encodeStart,packetizeStart=encodeStart,packetizeEnd=encodeStart;
-  // The snapshot has not changed since this keep-alive was encoded; the
-  // receiver decodes every frame independently, so the same bytes are valid.
-  const bool reuseKeepAlive=keepAlive&&partialFrame&&keepAliveCached&&keepAliveBytes.size()<=bitstream.size()&&keepAlivePackets.size()<=packets.size()&&
-   crop.offset.x==keepAliveCrop.offset.x&&crop.offset.y==keepAliveCrop.offset.y&&crop.extent.width==keepAliveCrop.extent.width&&crop.extent.height==keepAliveCrop.extent.height;
-  if(reuseKeepAlive){
-   std::memcpy(bitstream.data(),keepAliveBytes.data(),keepAliveBytes.size());
-   std::copy(keepAlivePackets.begin(),keepAlivePackets.end(),packets.begin());
-   packetCount=keepAlivePackets.size();++keepAliveReused;
-   encodeEnd=packetizeStart=packetizeEnd=Clock::now();
-  }else{
-		release.sync.value = ++timeline;
-		if (!check(pyrowave_encoder_encode_gpu_scaled(frameEncoder, &acquire, &release, &scaleInfo, &frameRate), "GPU encode"))
-			return 14;
-		encodeEnd = Clock::now();
-  if(stageTrace.Enabled())stages.t1Return=StageUtcUs();
-		liveEncodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
-
-		packetizeStart = Clock::now();
-  const void* mappedBitstream=nullptr;const void* mappedMetadata=nullptr;size_t mappedSize=0,metadataSize=0;
-  if(!check(pyrowave_encoder_get_mapped_raw_bitstream(frameEncoder,&mappedBitstream,&mappedSize,&mappedMetadata,&metadataSize),"wait for encoded GPU frame"))return 15;
-  const auto gpuReadbackEnd=Clock::now();
-  if(stageTrace.Enabled())stages.t2=StageUtcUs();
-  liveGpuReadbackMs.push_back(std::chrono::duration<double,std::milli>(gpuReadbackEnd-packetizeStart).count());
-  // Partial frames reserve packet 0 and 16 bytes for the region descriptor.
-  const size_t descriptorBytes=partialFrame?16:0,firstPacket=partialFrame?1:0;
-  char tableProblem[192]={};
-  frameUsable=!blockTableProblem(mappedMetadata,metadataSize,mappedSize,bitstream.size()-descriptorBytes,tableProblem,sizeof(tableProblem));
-  if(frameUsable){
-   if (!check(pyrowave_encoder_compute_num_packets(frameEncoder, packetBoundary, &packetCount), "compute packet count"))
-    return 15;
-   // An impossible packet count is the same corrupt block table seen from another side.
-   if (packetCount + 1 > packets.size()){
-    std::snprintf(tableProblem,sizeof(tableProblem),"packet count %zu exceeds provisioned capacity %zu",packetCount,packets.size());
-    frameUsable=false;
-   }
+  auto encodeEnd=encodeStart;
+  bool reuseKeepAlive=false;
+  if(keepAlive&&partialFrame){
+   std::lock_guard<std::mutex> lock(pipelineMutex);
+   reuseKeepAlive=keepAliveCached&&keepAliveGeneration==snapshotGeneration&&
+    crop.offset.x==keepAliveCrop.offset.x&&crop.offset.y==keepAliveCrop.offset.y&&crop.extent.width==keepAliveCrop.extent.width&&crop.extent.height==keepAliveCrop.extent.height;
   }
-  if(!frameUsable){
-   // Drop the frame and resynchronise with a full one instead of copying wild memory.
-   ++rejectedFrames;
-   if(rejectedFrames<=10||rejectedFrames%100==0)
-    std::fprintf(stderr,"Rejected corrupt encoder output #%llu: %s (partial=%d crop=%ux%u)\n",(unsigned long long)rejectedFrames,tableProblem,partialFrame?1:0,partialFrame?crop.extent.width:0u,partialFrame?crop.extent.height:0u);
-   damageUnknown=true;packetCount=0;
-  }
+  if(reuseKeepAlive){frameSlot=nullptr;++keepAliveReused;}
   else{
-   if (!check(pyrowave_encoder_packetize(frameEncoder, packets.data()+firstPacket, packetBoundary, &packetCount,
-                                         bitstream.data()+descriptorBytes, bitstream.size()-descriptorBytes), "packetize GPU frame"))
-    return 17;
-   if(partialFrame){
-    const uint16_t descriptor[4]={uint16_t(crop.offset.x),uint16_t(crop.offset.y),uint16_t(crop.extent.width),uint16_t(crop.extent.height)};
-    std::memcpy(bitstream.data(),descriptor,sizeof(descriptor));
-    for(size_t i=1;i<=packetCount;++i)packets[i].offset+=descriptorBytes;
-    packets[0]={0,sizeof(descriptor)};++packetCount;
+   if(!partialFrame){
+    frameSlot=encoderSlotFor(fullEncoders,Width,Height);
+    // No second full-frame encoder: fall back to one frame at a time.
+    if(!frameSlot){waitPipeline(0);framesInFlight=0;frameSlot=&fullEncoders.front();}
    }
+   if(framesInFlight)++pipelineOverlaps;
+   release.sync.value = ++timeline;
+   // Large moving pictures stop at the floor instead of filling the budget with
+   // detail nobody sees; the strips of a still picture restore all of it.
+   const bool floorOn=qualityFloor>0&&!detailFrame&&frameRate.maximum_bitstream_size>150000;
+   pyrowave_encoder_set_quality_floor(frameSlot->encoder,floorOn?qualityFloor:0);
+   if (!check(pyrowave_encoder_encode_gpu_scaled(frameSlot->encoder, &acquire, &release, &scaleInfo, &frameRate), "GPU encode"))
+    return 14;
+   encodeEnd = Clock::now();
+   if(stageTrace.Enabled())stages.t1Return=StageUtcUs();
+   liveEncodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
+   // Queued on the D3D11 context: the next copy into the shared texture runs
+   // on the GPU only after this encode has read it.
+   if (FAILED(d3dContext4->Wait(fence.Get(), timeline)))
+   {
+    std::fprintf(stderr, "D3D11 wait for Vulkan encode failed\n");
+    return 18;
+   }
+   frameSlot->busy.store(true);
   }
-		packetizeEnd = Clock::now();
-		livePacketizeMs.push_back(std::chrono::duration<double, std::milli>(packetizeEnd - packetizeStart).count());
-  liveCpuPacketizeMs.push_back(std::chrono::duration<double,std::milli>(packetizeEnd-gpuReadbackEnd).count());
-  if(keepAlive&&partialFrame&&frameUsable){
-   size_t used=0;for(size_t i=0;i<packetCount;++i)used=std::max(used,size_t(packets[i].offset)+size_t(packets[i].size));
-   if(used<=bitstream.size()){keepAliveBytes.assign(bitstream.begin(),bitstream.begin()+used);keepAlivePackets.assign(packets.begin(),packets.begin()+packetCount);keepAliveCrop=crop;keepAliveCached=true;}
+  {
+   EncodeJob job;job.slot=frameSlot;job.partial=partialFrame;job.keepAlive=keepAlive;job.reuse=reuseKeepAlive;job.crop=crop;job.generation=snapshotGeneration;
+   job.publish=udp != INVALID_SOCKET && frameStart >= measureStart && frameStart < end;
+   job.measured=measureSeconds > 0 && frameStart >= measureStart && frameStart < end;
+   job.id=uint32_t(frame);job.utc=captureUtcMs;job.frameStart=frameStart;job.sourceStart=sourceStart;job.stages=stages;job.budgetScale=budgetScale;
+   if(job.publish)sentRegions[frame%64]={frame,!partialFrame,{LONG(crop.offset.x),LONG(crop.offset.y),LONG(crop.offset.x+crop.extent.width),LONG(crop.offset.y+crop.extent.height)}};
+   if(job.measured)
+   {
+    captureMs.push_back(std::chrono::duration<double, std::milli>(captureEnd - copyStart).count());
+    encodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
+   }
+   {std::lock_guard<std::mutex> lock(pipelineMutex);pipelineJobs.push_back(job);++pipelineInFlight;}
+   pipelineWork.notify_one();
   }
-  }
-		uint64_t frameBytes = 0;
-		for (size_t i = 0; i < packetCount; ++i)
-			frameBytes += packets[i].size;
-  ++totalEncodedFrames;totalEncodedBytes+=frameBytes;liveEncodedBytes.push_back(double(frameBytes));
-  if(stageTrace.Enabled())stages.packetized=StageUtcUs();
-  // Include encryption, IPv4/UDP and Ethernet framing/IFG in the link budget.
-  // Quality changes to fit the link; the capture FPS target never changes here.
-  uint64_t estimatedWireBytes=0;
-  for(size_t i=0;i<packetCount;++i){
-   const uint64_t fragments=(packets[i].size+FragmentPayloadBytes-1)/FragmentPayloadBytes;
-   estimatedWireBytes+=((udpSegmented||sendRio)?fragments*FragmentPayloadBytes:packets[i].size)+fragments*(sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38);
-   if(fec)estimatedWireBytes+=FragmentPayloadBytes+sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38;
-  }
-  if(!partialFrame)lastEstimatedWireMbps=double(estimatedWireBytes)*8.0*CaptureFps/1000000.0;
-  // Compare at the unscaled budget so receiver-loss scaling is not undone here.
-  const double unscaledWireBytes=double(estimatedWireBytes)/budgetScale;
-  if(wireBytesPerFrame>0&&!partialFrame&&frameUsable){
-   if(unscaledWireBytes>wireBytesPerFrame*1.01)
-    rate.maximum_bitstream_size=std::max<size_t>(65536,size_t(double(rate.maximum_bitstream_size)*wireBytesPerFrame/unscaledWireBytes*0.99))&~size_t(3);
-   else if(unscaledWireBytes<wireBytesPerFrame*0.98&&rate.maximum_bitstream_size<std::min(maxFrameBytes,sendDeadlineBudget))
-    rate.maximum_bitstream_size=std::min(std::min(maxFrameBytes,sendDeadlineBudget),rate.maximum_bitstream_size+std::max<size_t>(256,rate.maximum_bitstream_size/200))&~size_t(3);
-  }
-		if (!reuseKeepAlive && FAILED(d3dContext4->Wait(fence.Get(), timeline)))
-		{
-			std::fprintf(stderr, "D3D11 wait for Vulkan encode failed\n");
-			return 18;
-		}
-		const auto sendStart = Clock::now();
-		if (frameUsable && udp != INVALID_SOCKET && frameStart >= measureStart && frameStart < end)
-		{
-			if (packetCount > UINT16_MAX) { std::fprintf(stderr, "packet count overflow\n"); return 21; }
-			networkSender->Publish(bitstream, packets, packetCount, uint32_t(frame), captureUtcMs, sourceStart,stages,partialFrame?PartialDatagramMagic:FullDatagramMagic);
-			publishedPartial[1]=publishedPartial[0];publishedPartial[0]=partialFrame;
-		}
-		if(!networkSender)liveFrameToUdpMs.push_back(std::chrono::duration<double, std::milli>(Clock::now() - frameStart).count());
-
-		if (measureSeconds > 0 && frameStart >= measureStart && frameStart < end)
-		{
-			captureMs.push_back(std::chrono::duration<double, std::milli>(captureEnd - copyStart).count());
-			encodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
-			packetizeMs.push_back(std::chrono::duration<double, std::milli>(packetizeEnd - packetizeStart).count());
-			totalMs.push_back(std::chrono::duration<double, std::milli>(Clock::now() - sourceStart).count());
-			packetBytes += frameBytes;
-			++measuredFrames;
-		}
+  if(!encodePipeline){waitPipeline(0);drainPipeline();}
 		const auto target = start + std::chrono::nanoseconds((int64_t(frame) + 1) * 1000000000ll / Fps);
 		if (!duplication && target > Clock::now())
 			std::this_thread::sleep_until(target);
 	}
+	waitPipeline(0);drainPipeline();pipelineThread.Stop();
 	writeLiveStats();
 	if (captureTimer) CloseHandle(captureTimer);
 	if(networkSender){networkSender->Stop();udpBytes=networkSender->totalBytes.load();}
@@ -1298,7 +1500,7 @@ int wmain(int argc, wchar_t **argv)
 	            percentile(packetizeMs, 0.95), percentile(totalMs, 0.50), percentile(totalMs, 0.95), percentile(totalMs, 0.95));
 
 	for(auto&e:partialEncoders)pyrowave_encoder_destroy(e.encoder);
-	pyrowave_encoder_destroy(encoder);
+	for(auto&e:fullEncoders)pyrowave_encoder_destroy(e.encoder);
 	pyrowave_sync_object_destroy(sync);
 	pyrowave_image_destroy(image);
 	pyrowave_device_destroy(device);

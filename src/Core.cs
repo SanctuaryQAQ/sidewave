@@ -76,8 +76,16 @@ class Settings {
  public bool SkipImmediateSend=false;
  // Experimental: send only changed regions; requires a receiver that decodes partial frames.
  public bool PartialFrames=false;
+ // Full-resolution colour (4:4:4): sharper coloured text for about twice the codec
+ // work and data of the default 4:2:0. Receivers without 4:2:0 always get 4:4:4.
+ public bool Chroma444=false;
  // Experimental: the receiver shows the host pointer with its own hardware cursor.
  public bool ClientCursor=false;
+ // Raise the pointer speed while it is on the virtual display so it moves the same
+ // physical distance on a denser receiver panel; restored when it leaves.
+ public bool MatchPointerSpeed=true;
+ // Scale in percent the user chose for the virtual display; 0 leaves the Windows default.
+ public int VirtualDisplayScale=0;
  // Capture a desktop update immediately; fixed-cadence repeats still fill gaps.
  public bool CaptureOnUpdate=true;
  // Lower the frame budget while the receiver loses frames; applies without a restart.
@@ -297,16 +305,41 @@ class Engine:IDisposable {
 }
 // A short-lived successful restart must not reset the crash-loop budget.
 // Explicit user Apply/Stop resets it; sustained healthy video resets it later.
+// GPU faults are counted apart and survive healthy video: each one may have
+// cost a display driver reset, so a second one within 30 minutes stops
+// automatic recovery instead of resetting the GPU every minute or two, and a
+// restart after one first gives the driver time to recover.
 class VideoRecovery {
+ public const int GpuFaultWindowMinutes=30,GpuRecoverySeconds=10;
  public int Attempts{get;private set;}
  public bool Pending{get;private set;}
- public bool Exhausted{get{return Attempts>=3;}}
- DateTime next,healthySince=DateTime.MinValue;
- public void Reset(){Attempts=0;Pending=false;healthySince=DateTime.MinValue;}
- public bool Failed(DateTime now){healthySince=DateTime.MinValue;if(Pending)return false;Pending=true;next=now.AddSeconds(1<<Attempts);return true;}
+ public bool GpuStopped{get;private set;}
+ public bool Exhausted{get{return Attempts>=3||GpuStopped;}}
+ DateTime next,healthySince=DateTime.MinValue,lastGpuFault=DateTime.MinValue;
+ public void Reset(){ResetRetries();GpuStopped=false;lastGpuFault=DateTime.MinValue;}
+ void ResetRetries(){Attempts=0;Pending=false;healthySince=DateTime.MinValue;}
+ public bool Failed(DateTime now){return Failed(now,false);}
+ public bool Failed(DateTime now,bool gpuFault){
+  healthySince=DateTime.MinValue;if(Pending)return false;Pending=true;next=now.AddSeconds(1<<Attempts);
+  if(gpuFault){
+   if(lastGpuFault!=DateTime.MinValue&&(now-lastGpuFault).TotalMinutes<GpuFaultWindowMinutes)GpuStopped=true;
+   lastGpuFault=now;if(next<now.AddSeconds(GpuRecoverySeconds))next=now.AddSeconds(GpuRecoverySeconds);
+  }
+  return true;
+ }
  public bool TryAttempt(DateTime now){if(!Pending||Exhausted||now<next)return false;++Attempts;next=now.AddSeconds(1<<Attempts);return true;}
  public void Recovered(DateTime now){Pending=false;healthySince=now;}
- public void Healthy(DateTime now){if(healthySince==DateTime.MinValue)healthySince=now;if((now-healthySince).TotalSeconds>=60)Reset();}
+ public void Healthy(DateTime now){if(healthySince==DateTime.MinValue)healthySince=now;if((now-healthySince).TotalSeconds>=60)ResetRetries();}
+ // Sender exits that follow a GPU fault: encode submission (14), waiting for
+ // or packetising encoder output (15, 17), the D3D11 wait on encoder work (18),
+ // or capture failing because the device was removed, hung or reset (20).
+ // Capture access lost on a desktop switch (0x887A0026) is not one.
+ public static bool IsGpuFault(int? code,string diagnostic){
+  if(code==14||code==15||code==17||code==18)return true;
+  if(code!=20||diagnostic==null)return false;
+  string d=diagnostic.ToLowerInvariant();
+  return d.Contains("0x887a0005")||d.Contains("0x887a0006")||d.Contains("0x887a0007")||d.Contains("0x887a0020");
+ }
 }
 // Lowers the sender's frame budget while the receiver loses frames and probes
 // back up once delivery is clean. A cut that does not reduce loss (a faulty

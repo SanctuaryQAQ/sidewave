@@ -24,6 +24,28 @@ class SenderRecoveryTests {
   p.Failed(t);p.TryAttempt(t.AddSeconds(1));p.Recovered(t.AddSeconds(2));p.Healthy(t.AddSeconds(62));
   Check(p.Attempts==0&&!p.Pending,"Healthy video did not replenish retry budget.");
  }
+ static void GpuPolicy(){
+  DateTime t=new DateTime(2026,12,15,13,30,0,DateTimeKind.Utc);
+  Check(VideoRecovery.IsGpuFault(15,"")&&VideoRecovery.IsGpuFault(18,"")&&VideoRecovery.IsGpuFault(14,"")&&VideoRecovery.IsGpuFault(17,""),"Encoder GPU failure not classified.");
+  Check(VideoRecovery.IsGpuFault(20,"Desktop Duplication AcquireNextFrame failed: 0x887a0005"),"Removed device not classified.");
+  Check(!VideoRecovery.IsGpuFault(20,"Desktop Duplication AcquireNextFrame failed: 0x887a0026"),"Desktop switch counted as GPU fault.");
+  Check(!VideoRecovery.IsGpuFault(22,"UDP send failed: 10055")&&!VideoRecovery.IsGpuFault(null,"")&&!VideoRecovery.IsGpuFault(-1,""),"Non-GPU exit counted as GPU fault.");
+  var p=new VideoRecovery();
+  Check(p.Failed(t,true)&&!p.GpuStopped,"First GPU fault stopped recovery.");
+  Check(!p.TryAttempt(t.AddSeconds(9)),"Restart did not wait for the driver to recover.");
+  Check(p.TryAttempt(t.AddSeconds(10)),"Restart after the first GPU fault missing.");
+  p.Recovered(t.AddSeconds(11));p.Healthy(t.AddSeconds(11));p.Healthy(t.AddSeconds(80));
+  Check(p.Attempts==0&&!p.Pending,"Healthy video did not replenish ordinary retries.");
+  Check(p.Failed(t.AddMinutes(5),true)&&p.GpuStopped&&p.Exhausted,"Second GPU fault within the window did not stop recovery.");
+  Check(!p.TryAttempt(t.AddHours(5)),"Recovery restarted after repeated GPU faults.");
+  p.Reset();Check(!p.GpuStopped&&!p.Exhausted&&!p.Pending,"Apply did not clear the GPU fault stop.");
+  var q=new VideoRecovery();
+  q.Failed(t,true);q.TryAttempt(t.AddSeconds(10));q.Recovered(t.AddSeconds(11));q.Healthy(t.AddSeconds(11));q.Healthy(t.AddSeconds(80));
+  Check(q.Failed(t.AddMinutes(31),true)&&!q.GpuStopped&&q.TryAttempt(t.AddMinutes(31).AddSeconds(10)),"GPU faults far apart stopped recovery.");
+  var r=new VideoRecovery();
+  r.Failed(t,false);Check(r.TryAttempt(t.AddSeconds(1)),"Ordinary exit got the GPU recovery delay.");
+  r.Recovered(t.AddSeconds(2));Check(r.Failed(t.AddSeconds(3),false)&&!r.GpuStopped,"Ordinary exits stopped recovery as GPU faults.");
+ }
  static void EngineProcess(){
   string folder=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),log=Path.Combine(folder,"engine-fixture.log");
   if(File.Exists(log))File.Delete(log);
@@ -46,7 +68,7 @@ class SenderRecoveryTests {
  public static int Main(string[] args){
   if(args.Length>0&&args[0]=="--crash-child"){Console.Error.WriteLine(new String('x',4096)+"UDP send failed: 10055");Thread.Sleep(100);return 22;}
   if(args.Length>0&&args[0]=="--wait-child"){Console.Error.WriteLine("running");Thread.Sleep(15000);return 0;}
-  try{Policy();EngineProcess();File.WriteAllText(args[0],Json.Write(new{passed=true,checks=checks,processExitCode=22,maxAutomaticRetries=3}));return 0;}
+  try{Policy();GpuPolicy();EngineProcess();File.WriteAllText(args[0],Json.Write(new{passed=true,checks=checks,processExitCode=22,maxAutomaticRetries=3}));return 0;}
   catch(Exception e){File.WriteAllText(args[0],Json.Write(new{passed=false,checks=checks,error=e.ToString()}));return 1;}
  }
 }

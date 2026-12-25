@@ -88,16 +88,18 @@ sustained measurements. It does not send an unprotected multi-packet frame.
 
 The requested Mbps remains an encoding ceiling. The sender also constrains
 quality against measured transmit capacity without changing the capture target.
-Once per statistics interval (about one second), the 90th percentile completed
-frame transmit time in constant cadence mode is compared with the capture
-period. Legacy desktop-update mode uses the median instead. Above 95% of that
-period, the active codec budget shrinks by at most 10%, targeting 90% of the
-period. Below 80%, the ceiling recovers by 2.5% per interval. It stays within the
-requested budget and the 64 KiB codec floor; wire-overhead control still applies.
-This is quality adaptation, not retransmission or a resolution/chroma change.
-The 90th percentile generally excludes isolated stalls while retaining headroom
-for slower frames. The udp_send_p50_ms field remains the median diagnostic;
-udp_send_p95_ms separately records the slower tail.
+The ceiling is what the paced link carries in three quarters of the frame
+period (at most 10 ms), including headers and parity. Once per statistics
+interval (about one second) the transmit time of every substantial frame is
+projected to the full budget. A median above 92% of the limit in two successive
+intervals means a slow link: the budget is cut towards 80% of the limit, at most
+by half. A 90th percentile above 97% alone means stalls of the adapter or the
+scheduler, which smaller frames do not prevent: only three late intervals in a
+row lower the budget, by 5%, and never below 75% of the ceiling. Otherwise it
+recovers towards the ceiling, limited by the rate that was measured. A single
+stall therefore does not change the quality. The codec floor is 64 KiB and
+wire-overhead control still applies. This is quality adaptation, not
+retransmission or a resolution/chroma change.
 `--no-send-deadline-control` disables it for controlled comparisons.
 
 ## Client cursor (experimental)

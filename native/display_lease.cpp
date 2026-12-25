@@ -1,10 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <swdevice.h>
+#include <cfgmgr32.h>
+#include <winioctl.h>
 #include <string>
 #include <set>
 #include <cstdio>
 #pragma comment(lib,"swdevice.lib")
+#pragma comment(lib,"cfgmgr32.lib")
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"advapi32.lib")
 struct CreatedState{HANDLE event;HRESULT result;};
@@ -71,6 +74,89 @@ bool Apply(const std::wstring&name,DWORD w,DWORD h,DWORD hz,const std::wstring&s
  }
  Write(status,L"READY|"+name+L"|"+std::to_wstring(w)+L"|"+std::to_wstring(h)+L"|"+std::to_wstring(actual.dmDisplayFrequency)+L"|"+std::to_wstring(id));return true;
 }
+// Control interface of a persistent LanScreen adapter; keep in sync with LanScreenControl.h of the
+// LanScreen driver. Such an adapter is installed once and stays loaded, so a session only plugs a
+// monitor into it instead of creating a whole display adapter while games may be running.
+static const GUID LanScreenControl={0x4ddd5c08,0x0895,0x47fd,{0x94,0x2a,0x6b,0xa1,0x0e,0x72,0x4a,0x78}};
+const DWORD LsPlug=CTL_CODE(FILE_DEVICE_UNKNOWN,0x8A0,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+const DWORD LsUnplug=CTL_CODE(FILE_DEVICE_UNKNOWN,0x8A1,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+const DWORD LsPing=CTL_CODE(FILE_DEVICE_UNKNOWN,0x8A2,METHOD_BUFFERED,FILE_READ_ACCESS|FILE_WRITE_ACCESS);
+struct LsPlugIn{UINT32 Version,Width,Height,Refresh;GUID Owner;};
+struct LsLease{UINT32 Version,Lease,Reused;};
+HANDLE OpenLanScreenControl(){
+ ULONG size=0;
+ if(CM_Get_Device_Interface_List_SizeW(&size,(LPGUID)&LanScreenControl,nullptr,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS||size<2)return INVALID_HANDLE_VALUE;
+ std::wstring list(size,L'\0');
+ if(CM_Get_Device_Interface_ListW((LPGUID)&LanScreenControl,nullptr,&list[0],size,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS)return INVALID_HANDLE_VALUE;
+ for(const wchar_t*p=list.c_str();*p;p+=wcslen(p)+1){
+  HANDLE h=CreateFileW(p,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
+  if(h!=INVALID_HANDLE_VALUE)return h;
+ }
+ return INVALID_HANDLE_VALUE;
+}
+// The heartbeat keeps the lease alive; the driver unplugs the monitor a few seconds after it stops,
+// so a killed process leaves no monitor behind. The lock keeps pings in order with re-plugs.
+struct Lease{HANDLE control,stop;CRITICAL_SECTION lock;UINT32 id;GUID owner;volatile LONG lost;};
+bool Plug(Lease&l,DWORD w,DWORD h,DWORD hz,bool&reused){
+ LsPlugIn in{1,w,h,hz,l.owner};LsLease out{};DWORD n=0;
+ EnterCriticalSection(&l.lock);
+ bool ok=DeviceIoControl(l.control,LsPlug,&in,sizeof(in),&out,sizeof(out),&n,nullptr)&&n>=sizeof(out)&&out.Lease!=0;
+ if(ok)l.id=out.Lease;
+ LeaveCriticalSection(&l.lock);
+ reused=ok&&out.Reused!=0;return ok;
+}
+void Send(Lease&l,DWORD code){
+ EnterCriticalSection(&l.lock);
+ LsLease in{1,l.id,0};DWORD n=0;
+ if(l.id&&!DeviceIoControl(l.control,code,&in,sizeof(in),nullptr,0,&n,nullptr)&&code==LsPing)InterlockedExchange(&l.lost,1);
+ LeaveCriticalSection(&l.lock);
+}
+DWORD WINAPI Heartbeat(void*p){auto*l=(Lease*)p;while(WaitForSingleObject(l->stop,1000)==WAIT_TIMEOUT)Send(*l,LsPing);return 0;}
+std::wstring LanScreenDisplay(){
+ for(int attempt=0;attempt<200;++attempt){
+  for(DWORD i=0;i<64;++i){
+   DISPLAY_DEVICEW d{};d.cb=sizeof(d);if(!EnumDisplayDevicesW(nullptr,i,&d,0))break;
+   // Only the root-enumerated adapter: a per-session (SWD) one may belong to another receiver.
+   if((d.StateFlags&DISPLAY_DEVICE_ACTIVE)&&wcsstr(d.DeviceString,L"LanScreen")&&_wcsnicmp(d.DeviceID,L"ROOT\\",5)==0)return d.DeviceName;
+  }
+  Sleep(100);
+ }
+ return L"";
+}
+// Returns -1 when no persistent adapter can take this session, so the caller creates its own.
+int RunPersistent(const std::wstring&path,const std::wstring&deviceId,DWORD w,DWORD h,DWORD hz,HANDLE parent){
+ Lease l{OpenLanScreenControl(),nullptr,{},0,{},0};
+ if(l.control==INVALID_HANDLE_VALUE)return -1;
+ for(int i=0;i<16;++i)((unsigned char*)&l.owner)[i]=(unsigned char)wcstoul(deviceId.substr(i*2,2).c_str(),nullptr,16);
+ InitializeCriticalSection(&l.lock);
+ bool reused=false;
+ if(!Plug(l,w,h,hz,reused)){DeleteCriticalSection(&l.lock);CloseHandle(l.control);return -1;}
+ l.stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+ HANDLE beat=l.stop?CreateThread(nullptr,0,Heartbeat,&l,0,nullptr):nullptr;
+ int code=0;std::wstring display;
+ if(!beat){Write(path,L"ERROR|HEARTBEAT");code=2;}
+ else if((display=LanScreenDisplay()).empty()){Write(path,L"ERROR|DISPLAY_ENUMERATION");code=3;}
+ else if(!Apply(display,w,h,hz,path,0))code=4;
+ else{
+  std::wstring stop=path+L".stop",mode=path+L".mode";
+  while(GetFileAttributesW(stop.c_str())==INVALID_FILE_ATTRIBUTES&&(!parent||WaitForSingleObject(parent,0)==WAIT_TIMEOUT)){
+   if(l.lost){Write(path,L"ERROR|DISPLAY_LOST");code=6;break;}
+   FILE*f=_wfopen(mode.c_str(),L"rt");if(f){
+    int id=0;unsigned nw=0,nh=0,nr=0;int n=fscanf(f,"%d|%u|%u|%u",&id,&nw,&nh,&nr);fclose(f);DeleteFileW(mode.c_str());
+    if(n==4&&id>0&&nw>=640&&nw<=3840&&nh>=480&&nh<=2160&&(nr==60||nr==120||nr==165||nr==240)){
+     // The driver keeps the monitor when it already offers the mode and re-plugs it otherwise.
+     if(!Plug(l,nw,nh,nr,reused))Write(path,L"ERROR|MODE_UNAVAILABLE|"+std::to_wstring(id));
+     else if(!reused&&(display=LanScreenDisplay()).empty())Write(path,L"ERROR|DISPLAY_ENUMERATION|"+std::to_wstring(id));
+     else Apply(display,nw,nh,nr,path,id);
+    }
+   }Sleep(50);
+  }
+ }
+ if(beat){SetEvent(l.stop);WaitForSingleObject(beat,5000);CloseHandle(beat);}
+ if(l.stop)CloseHandle(l.stop);
+ Send(l,LsUnplug);DeleteCriticalSection(&l.lock);CloseHandle(l.control);
+ if(parent)CloseHandle(parent);DeleteFileW((path+L".stop").c_str());return code;
+}
 int wmain(int argc,wchar_t**argv){
  std::wstring path,backend=L"vdd",deviceId;DWORD w=2560,h=1440,hz=120,parentId=0;
  for(int i=1;i<argc;++i){
@@ -85,6 +171,7 @@ int wmain(int argc,wchar_t**argv){
  if(deviceId.size()!=32||deviceId.find_first_not_of(L"0123456789abcdefABCDEF")!=std::wstring::npos)return 1;
  HANDLE parent=parentId?OpenProcess(SYNCHRONIZE,FALSE,parentId):nullptr;
  if(parentId&&!parent)return 5;
+ if(backend==L"lanscreen"){int code=RunPersistent(path,deviceId,w,h,hz,parent);if(code>=0)return code;}
  if(backend==L"vdd")EnsureModes(w,h);
  auto before=Displays();const wchar_t*hw=backend==L"vdd"?L"MttVDD\0":L"LanScreenDisplay\0";
  // Stable adapter identity lets Windows reuse its display configuration on reconnect.

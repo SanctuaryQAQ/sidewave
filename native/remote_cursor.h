@@ -48,7 +48,7 @@ inline uint64_t CursorUtcUs()
 // the current shape (on change, else every second, healing lost fragments).
 template<class Seal>
 class RemoteCursorSender {
- SOCKET socket;sockaddr_in destination;RECT output;Seal seal;
+ SOCKET socket;sockaddr_in destination;RECT output;HMONITOR monitor;Seal seal;
  std::mutex mutex;std::vector<uint8_t> shape;CursorShapeHeader shapeInfo{};uint32_t serial=0;
  std::vector<uint8_t> raw;
  std::atomic<bool> stopping{false};std::thread worker;
@@ -65,11 +65,16 @@ class RemoteCursorSender {
   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
   CursorDatagramHeader last{};uint32_t sentSerial=0;bool havePosition=false;
-  ULONGLONG lastPositionMs=0,lastShapeMs=0;
+  ULONGLONG lastPositionMs=0,lastShapeMs=0,lastOutputMs=0;
   std::vector<uint8_t> local;CursorShapeHeader localInfo{};
   while(!stopping.load(std::memory_order_relaxed)){
    LARGE_INTEGER due{};due.QuadPart=-10000; // 1 ms
    if(timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(timer,5);else Sleep(1);
+   // DXGI's desktop rect comes from this system-aware process: on a monitor
+   // scaled differently from the primary it is shrunk (2560x1440 at 150% next
+   // to a 125% primary reads 2133x1200), which hid the pointer near the right
+   // and bottom edges. Take the physical rect on this per-monitor thread.
+   if(monitor&&GetTickCount64()-lastOutputMs>=1000){MONITORINFO mi{};mi.cbSize=sizeof(mi);if(GetMonitorInfoW(monitor,&mi))output=mi.rcMonitor;lastOutputMs=GetTickCount64();}
    CURSORINFO ci{};ci.cbSize=sizeof(ci);if(!GetCursorInfo(&ci))continue;
    const uint64_t sampled=CursorUtcUs();
    CursorDatagramHeader h{};h.magic=CursorDatagramMagic;h.kind=CursorKindPosition;
@@ -96,7 +101,8 @@ class RemoteCursorSender {
   if(timer)CloseHandle(timer);
  }
 public:
- RemoteCursorSender(SOCKET s,const sockaddr_in&to,const RECT&desktop,Seal sealer):socket(s),destination(to),output(desktop),seal(sealer){
+ // screen: the captured monitor; desktop is only the fallback when it is unknown.
+ RemoteCursorSender(SOCKET s,const sockaddr_in&to,const RECT&desktop,HMONITOR screen,Seal sealer):socket(s),destination(to),output(desktop),monitor(screen),seal(sealer){
   worker=std::thread([this]{Run();});
  }
  ~RemoteCursorSender(){stopping=true;if(worker.joinable())worker.join();}
@@ -141,6 +147,20 @@ class RemoteCursorReceiver {
  uint32_t appliedSerial=0;
  HCURSOR previous=nullptr;
  POINT lastSet{LONG_MIN,LONG_MIN};
+ ULONGLONG ownerCheckedMs=0;bool ownsPointer=false;
+ // Helpers that start with the stream (or a screenshot task) can take the
+ // foreground without anyone using the laptop, which used to freeze the pointer
+ // over a display that was still fully visible. Keep driving it while the spot
+ // it moves to is our own window and nobody touched the laptop for 2 seconds.
+ bool MayMovePointer(HWND window,POINT p){
+  if(GetForegroundWindow()==window)return true;
+  const ULONGLONG now=GetTickCount64();if(ownerCheckedMs&&now-ownerCheckedMs<100)return ownsPointer;
+  ownerCheckedMs=now;ownsPointer=false;
+  LASTINPUTINFO input{};input.cbSize=sizeof(input);
+  if(!GetLastInputInfo(&input)||GetTickCount()-input.dwTime<2000)return false;
+  DWORD owner=0;const HWND under=WindowFromPoint(p);if(under)GetWindowThreadProcessId(under,&owner);
+  return ownsPointer=owner==GetCurrentProcessId();
+ }
  static HCURSOR Build(const CursorShapeHeader&s,const std::vector<uint8_t>&b){
   ICONINFO ii{};ii.fIcon=FALSE;ii.xHotspot=s.hotX;ii.yHotspot=s.hotY;
   const int w=s.width,h=s.height;
@@ -205,9 +225,10 @@ public:
   positions.fetch_add(1);
   const bool show=h.visible!=0;
   if(visible.exchange(show)!=show)PostMessageW(window,WM_SETCURSOR,WPARAM(window),MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));
-  // Never move the laptop's pointer while another application is in front.
-  if(!show||GetForegroundWindow()!=window)return true;
+  if(!show)return true;
   POINT p{LONG(videoX+(h.x+0.5f)*scale),LONG(videoY+(h.y+0.5f)*scale)};
+  // Never move the laptop's pointer while someone is using another application there.
+  if(!MayMovePointer(window,p))return true;
   if(p.x!=lastSet.x||p.y!=lastSet.y){SetCursorPos(p.x,p.y);lastSet=p;}
   if(calibrated){
    const double ms=double(int64_t(CursorUtcUs()-h.sampleUtcUs))/1000.0-double(hostOffsetMs);

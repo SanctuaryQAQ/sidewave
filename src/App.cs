@@ -30,8 +30,12 @@ class App {
  readonly Dictionary<string,Peer> peers=new Dictionary<string,Peer>();
  Forms.NotifyIcon tray;Discovery discovery;HostLink link;ClientService server;
  volatile bool stop,busy;bool exiting,manualStop;string busyAction="";DateTime nextRetry=DateTime.MinValue;int retrySeconds=1;
+ // AutoConnect only governs startup. A session that drops on its own (a NIC or
+ // driver reset, a cable reseat) is resumed for this long either way, keeping the
+ // virtual display so windows stay where they were; after that it is released.
+ const int ResumeSeconds=120;DateTime resumeUntil=DateTime.MinValue;
  DateTime lastStats,lastClock,lastScan;string lastStatus="";
- NetworkAddressChangedEventHandler networkChanged;long networkChangeAt;int poorNetworkSamples,networkVideoRecoveries;
+ EventHandler displayChanged;NetworkAddressChangedEventHandler networkChanged;long networkChangeAt;int poorNetworkSamples,networkVideoRecoveries;
  readonly VideoRecovery senderRecovery=new VideoRecovery();int senderVideoRecoveries;
  NamedPipeServerStream activation;
  List<Action> translations;bool changingLanguage;string clientAddressText="";
@@ -43,6 +47,7 @@ class App {
   manualStop=suppressAuto;
   client=isClient;Paths.Atomic(Path.Combine(Paths.Root,"app.json"),Json.Write(new{mode=client?"receive":"send"}));settings=Settings.Load(client?"client":"host");
   if(!client&&backendOverride!=null)settings.Backend=backendOverride;
+  if(!client)PointerSpeedMatch.RecoverStale();
   if(!client&&segmentationOverride.HasValue)settings.UdpSegmentation=segmentationOverride.Value;
   settings.Save(client?"client":"host");
   using(var source=File.OpenRead(Path.Combine(Paths.Bin,"MainWindow.xaml")))window=(Window)XamlReader.Load(source);
@@ -78,6 +83,8 @@ class App {
   translations=Language.Capture(window);InitLanguage();
   new Thread(Worker){IsBackground=true,Name="Application control"}.Start();
   new Thread(Activation){IsBackground=true,Name="Show existing window"}.Start();
+  window.StateChanged+=(s,e)=>window.Dispatcher.BeginInvoke(new Action(KeepOnScreen));
+  displayChanged=(s,e)=>UI(KeepOnScreen);SystemEvents.DisplaySettingsChanged+=displayChanged;
   window.Show();
  }
  static string PipeName(){return "SideWave-"+WindowsIdentity.GetCurrent().User.Value;}
@@ -99,7 +106,7 @@ class App {
   if(operation!="apply"&&operation!="stop-video"&&operation!="disconnect"&&operation!="quit")throw new IOException("Unknown local operation.");
   if(client&&operation!="quit")throw new IOException("This operation requires sender mode.");
   if(exiting||busy||controlState=="queued"||controlState=="running")throw new IOException("Application is busy.");
-  string[] fields={"operation","width","height","fps","budgetMbps","videoEncryption","packetProtection","protectionPacketBytes","sendPacingMbps","captureBackpressure","pipelinedSend","skipImmediateSend","partialFrames","captureOnUpdate","rioSend","rioReceive","receiveCpu","udpSegmentation","connectedUdp","sendBufferBytes","sendWindow","allowTearing","clientCursor"};
+  string[] fields={"operation","width","height","fps","budgetMbps","videoEncryption","packetProtection","protectionPacketBytes","sendPacingMbps","captureBackpressure","pipelinedSend","skipImmediateSend","partialFrames","chroma444","captureOnUpdate","rioSend","rioReceive","receiveCpu","udpSegmentation","connectedUdp","sendBufferBytes","sendWindow","allowTearing","clientCursor"};
   if(request.Keys.Any(k=>!fields.Contains(k)))throw new IOException("Unknown control field.");
   if(operation!="apply"&&request.Count!=1)throw new IOException("This operation does not accept display settings.");
   string id=Guid.NewGuid().ToString("N");controlId=id;controlError="";controlState="queued";
@@ -138,6 +145,7 @@ class App {
   bool pipeline=ControlBool(r,"pipelinedSend",settings.PipelinedSend),oldPipeline=settings.PipelinedSend;
   bool skipImmediate=ControlBool(r,"skipImmediateSend",settings.SkipImmediateSend),oldSkipImmediate=settings.SkipImmediateSend;
   bool partialFrames=ControlBool(r,"partialFrames",settings.PartialFrames),oldPartialFrames=settings.PartialFrames;
+  bool chroma444=ControlBool(r,"chroma444",settings.Chroma444),oldChroma444=settings.Chroma444;
   bool clientCursor=ControlBool(r,"clientCursor",settings.ClientCursor),oldClientCursor=settings.ClientCursor;
   bool captureOnUpdate=ControlBool(r,"captureOnUpdate",settings.CaptureOnUpdate),oldCaptureOnUpdate=settings.CaptureOnUpdate;
   if(!new[]{60,120,165,240}.Contains(fps)||!Budgets.Contains(budget))throw new IOException("Unsupported frame rate or bandwidth preset.");
@@ -151,6 +159,7 @@ class App {
    settings.PipelinedSend=pipeline;
    settings.SkipImmediateSend=skipImmediate;
    settings.PartialFrames=partialFrames;
+   settings.Chroma444=chroma444;
    settings.ClientCursor=clientCursor;
    settings.CaptureOnUpdate=captureOnUpdate;
    settings.RioSend=rio;settings.UdpSegmentation=segmentation;
@@ -163,7 +172,7 @@ class App {
    else{if(w==0){w=link.NativeWidth;h=link.NativeHeight;}link.Apply(w,h,fps,budget);}
    settings.Save("host");
    UI(()=>{syncingControls=true;try{
-    C<CheckBox>("VideoEncryption").IsChecked=settings.VideoEncryption;C<CheckBox>("PacketProtection").IsChecked=settings.PacketProtection;C<CheckBox>("AllowTearing").IsChecked=settings.AllowTearing;C<CheckBox>("PartialFrames").IsChecked=settings.PartialFrames;C<CheckBox>("ClientCursor").IsChecked=settings.ClientCursor;C<CheckBox>("SendPacing").IsChecked=settings.SendPacingMbps!=0;
+    C<CheckBox>("VideoEncryption").IsChecked=settings.VideoEncryption;C<CheckBox>("PacketProtection").IsChecked=settings.PacketProtection;C<CheckBox>("AllowTearing").IsChecked=settings.AllowTearing;C<CheckBox>("PartialFrames").IsChecked=settings.PartialFrames;C<CheckBox>("Chroma444").IsChecked=settings.Chroma444;C<CheckBox>("ClientCursor").IsChecked=settings.ClientCursor;C<CheckBox>("MatchPointerSpeed").IsChecked=settings.MatchPointerSpeed;C<CheckBox>("SendPacing").IsChecked=settings.SendPacingMbps!=0;
     C<ComboBox>("FrameRate").SelectedIndex=Array.IndexOf(new[]{60,120,165,240},settings.Fps);C<ComboBox>("Quality").SelectedIndex=Array.IndexOf(Budgets,settings.BudgetMbps);
     int ri=0;if(settings.NativeResolution!=true)for(int i=1;i<Resolutions.GetLength(0);++i)if(settings.Width==Resolutions[i,0]&&settings.Height==Resolutions[i,1])ri=i;C<ComboBox>("Resolution").SelectedIndex=ri;
    }finally{syncingControls=false;}});
@@ -172,6 +181,7 @@ class App {
    settings.PipelinedSend=oldPipeline;
    settings.SkipImmediateSend=oldSkipImmediate;
    settings.PartialFrames=oldPartialFrames;
+   settings.Chroma444=oldChroma444;
    settings.ClientCursor=oldClientCursor;
    settings.CaptureOnUpdate=oldCaptureOnUpdate;
    settings.RioSend=oldRio;settings.UdpSegmentation=oldSegmentation;
@@ -187,7 +197,21 @@ class App {
  [DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int bytes);
  static void DarkCaption(IntPtr handle){int dark=1,color=0x141414,text=0xF3F3F3;DwmSetWindowAttribute(handle,20,ref dark,4);DwmSetWindowAttribute(handle,35,ref color,4);DwmSetWindowAttribute(handle,36,ref text,4);}
  void UI(Action a){if(!stop)window.Dispatcher.BeginInvoke(a);}
- void Show(){window.Show();window.WindowState=WindowState.Normal;window.Activate();}
+ void Show(){window.Show();window.WindowState=WindowState.Normal;KeepOnScreen();window.Activate();}
+ [StructLayout(LayoutKind.Sequential)]struct WindowBounds{public int Left,Top,Right,Bottom;}
+ [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr window,out WindowBounds bounds);
+ [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
+ // Windows can leave the window at an off-screen position when the display it was
+ // on (often our own virtual display) goes away. Bring it back to the primary
+ // screen unless enough of its title bar is still reachable.
+ void KeepOnScreen(){
+  if(exiting||!window.IsVisible||window.WindowState!=WindowState.Normal)return;
+  IntPtr handle=new WindowInteropHelper(window).Handle;WindowBounds b;if(handle==IntPtr.Zero||!GetWindowRect(handle,out b))return;
+  var title=new System.Drawing.Rectangle(b.Left,b.Top,b.Right-b.Left,32);
+  foreach(var screen in Forms.Screen.AllScreens){var seen=System.Drawing.Rectangle.Intersect(title,screen.WorkingArea);if(seen.Width>=120&&seen.Height>=16)return;}
+  var area=Forms.Screen.PrimaryScreen.WorkingArea;
+  SetWindowPos(handle,IntPtr.Zero,area.Left+Math.Max(0,(area.Width-title.Width)/2),area.Top+Math.Max(0,(area.Height-(b.Bottom-b.Top))/2),0,0,0x0015); // no size, z-order or activation change
+ }
  void Queue(Action a){commands.Enqueue(a);}
  void SetStatus(string s){if(s!=lastStatus)Paths.Log("app",s);lastStatus=s;UI(()=>C<TextBlock>("Status").Text=Language.Tr(s));}
  void InitClient(){
@@ -267,11 +291,16 @@ class App {
   C<CheckBox>("PartialFrames").IsChecked=settings.PartialFrames;
   RoutedEventHandler partialChanged=(s,e)=>{if(!syncingControls)SetStatus("变化区域传输设置已更改，点击“应用画面设置”生效。");};
   C<CheckBox>("PartialFrames").Checked+=partialChanged;C<CheckBox>("PartialFrames").Unchecked+=partialChanged;
-  C<CheckBox>("ClientCursor").IsChecked=settings.ClientCursor;
+  C<CheckBox>("Chroma444").IsChecked=settings.Chroma444;
+  RoutedEventHandler chromaChanged=(s,e)=>{if(!syncingControls)SetStatus("色彩模式已更改，点击“应用画面设置”生效。");};
+  C<CheckBox>("Chroma444").Checked+=chromaChanged;C<CheckBox>("Chroma444").Unchecked+=chromaChanged;
+  C<CheckBox>("ClientCursor").IsChecked=settings.ClientCursor;C<CheckBox>("MatchPointerSpeed").IsChecked=settings.MatchPointerSpeed;
   RoutedEventHandler cursorChanged=(s,e)=>{if(!syncingControls)SetStatus("光标显示方式已更改，点击“应用画面设置”生效。");};
   C<CheckBox>("ClientCursor").Checked+=cursorChanged;C<CheckBox>("ClientCursor").Unchecked+=cursorChanged;
+  RoutedEventHandler pointerChanged=(s,e)=>{if(!syncingControls)SetStatus("副屏鼠标速度匹配已更改，点击“应用画面设置”生效。");};
+  C<CheckBox>("MatchPointerSpeed").Checked+=pointerChanged;C<CheckBox>("MatchPointerSpeed").Unchecked+=pointerChanged;
   C<CheckBox>("PacketProtection").IsChecked=settings.PacketProtection;
-  RoutedEventHandler autoChanged=(s,e)=>{settings.AutoConnect=C<CheckBox>("AutoConnect").IsChecked==true;settings.Save("host");SetStatus(settings.AutoConnect?"已开启启动时自动连接上次副机。":"已关闭自动连接。");if(!settings.AutoConnect)Queue(()=>{if(!link.Connected)link.Disconnect();Buttons();});};
+  RoutedEventHandler autoChanged=(s,e)=>{settings.AutoConnect=C<CheckBox>("AutoConnect").IsChecked==true;settings.Save("host");SetStatus(settings.AutoConnect?"已开启启动时自动连接上次副机。":"已关闭自动连接。");if(!settings.AutoConnect)Queue(()=>{resumeUntil=DateTime.MinValue;if(!link.Connected)link.Disconnect();Buttons();});};
   C<CheckBox>("AutoConnect").Checked+=autoChanged;C<CheckBox>("AutoConnect").Unchecked+=autoChanged;
   RoutedEventHandler protectionChanged=(s,e)=>{if(!syncingControls)SetStatus("丢包保护设置已更改，点击“应用画面设置”生效。");};
   C<CheckBox>("PacketProtection").Checked+=protectionChanged;C<CheckBox>("PacketProtection").Unchecked+=protectionChanged;
@@ -314,7 +343,9 @@ class App {
   settings.VideoEncryption=C<CheckBox>("VideoEncryption").IsChecked==true;
   settings.AllowTearing=C<CheckBox>("AllowTearing").IsChecked==true;
   settings.PartialFrames=C<CheckBox>("PartialFrames").IsChecked==true;
+  settings.Chroma444=C<CheckBox>("Chroma444").IsChecked==true;
   settings.ClientCursor=C<CheckBox>("ClientCursor").IsChecked==true;
+  settings.MatchPointerSpeed=C<CheckBox>("MatchPointerSpeed").IsChecked==true;
   // A rate chosen through local control stays until the box is unticked.
   settings.SendPacingMbps=C<CheckBox>("SendPacing").IsChecked==true?(settings.SendPacingMbps>0?settings.SendPacingMbps:-1):0;
   settings.PacketProtection=C<CheckBox>("PacketProtection").IsChecked==true;
@@ -327,8 +358,8 @@ class App {
   senderRecovery.Reset();
   BeginOperation("connect","正在安全连接副机…");
   try{link.Connect(ip,code);if(w==0){w=link.NativeWidth;h=link.NativeHeight;}
-   link.Apply(w,h,fps,budget);retrySeconds=1;UI(()=>C<TextBox>("PairCode").Clear());
-  }catch(Exception e){link.DropConnection(settings.AutoConnect&&!manualStop);SetStatus(e.Message);ScheduleRetry();}finally{busy=false;Buttons();}
+   link.Apply(w,h,fps,budget);retrySeconds=1;resumeUntil=DateTime.MinValue;UI(()=>C<TextBox>("PairCode").Clear());
+  }catch(Exception e){link.DropConnection(!manualStop&&(settings.AutoConnect||DateTime.UtcNow<resumeUntil));SetStatus(e.Message);ScheduleRetry();}finally{busy=false;Buttons();}
  }
  void Apply(int w,int h,int fps,int budget){
   manualStop=false;senderRecovery.Reset();
@@ -351,7 +382,7 @@ class App {
   C<Button>("Disconnect").Content=Language.Tr(busy&&busyAction=="disconnect"?"正在断开…":"断开");
   C<Button>("Apply").Content=Language.Tr(busy&&busyAction=="apply"?"正在应用…":"应用画面设置");
   C<ComboBox>("Resolution").IsEnabled=!busy;C<ComboBox>("FrameRate").IsEnabled=!busy;C<ComboBox>("Quality").IsEnabled=!busy;
-  C<CheckBox>("VideoEncryption").IsEnabled=!busy;C<CheckBox>("PacketProtection").IsEnabled=!busy;C<CheckBox>("AllowTearing").IsEnabled=!busy;C<CheckBox>("PartialFrames").IsEnabled=!busy;C<CheckBox>("ClientCursor").IsEnabled=!busy;C<CheckBox>("SendPacing").IsEnabled=!busy;
+  C<CheckBox>("VideoEncryption").IsEnabled=!busy;C<CheckBox>("PacketProtection").IsEnabled=!busy;C<CheckBox>("AllowTearing").IsEnabled=!busy;C<CheckBox>("PartialFrames").IsEnabled=!busy;C<CheckBox>("Chroma444").IsEnabled=!busy;C<CheckBox>("ClientCursor").IsEnabled=!busy;C<CheckBox>("MatchPointerSpeed").IsEnabled=!busy;C<CheckBox>("SendPacing").IsEnabled=!busy;
   if(!link.Connected)C<TextBlock>("Telemetry").Text="";
  });}
  void ScheduleRetry(){nextRetry=DateTime.UtcNow.AddSeconds(retrySeconds);retrySeconds=Math.Min(30,retrySeconds*2);}
@@ -359,9 +390,10 @@ class App {
  void RecoverExitedSender(DateTime now){
   if(manualStop||!link.VideoRequested){senderRecovery.Reset();return;}
   if(link.Streaming){senderRecovery.Healthy(now);return;}
-  if(senderRecovery.Failed(now)){
-   Paths.Log("host",link.SenderExitDiagnostic);
-   ClearTelemetry();SetStatus(senderRecovery.Exhausted?"发送器连续退出，点击应用可重试。":"发送器意外退出，正在准备恢复画面…");
+  string exitDiagnostic=link.SenderExitDiagnostic;bool gpuFault=VideoRecovery.IsGpuFault(link.SenderExitCode,exitDiagnostic);
+  if(senderRecovery.Failed(now,gpuFault)){
+   Paths.Log("host",exitDiagnostic+(gpuFault?" [GPU fault]":""));
+   ClearTelemetry();SetStatus(senderRecovery.GpuStopped?"显卡驱动连续出错，已停止自动恢复画面，以免反复重置显卡。点击应用可重试。":senderRecovery.Exhausted?"发送器连续退出，点击应用可重试。":"发送器意外退出，正在准备恢复画面…");
   }
   if(!senderRecovery.TryAttempt(now))return;
   BeginOperation("apply","正在恢复画面（"+senderRecovery.Attempts+"/3）…");
@@ -429,13 +461,22 @@ class App {
       RecoverExitedSender(now);
       if(data!=null&&link.ReceiverPid>0&&Json.I(data,"pid")==link.ReceiverPid)RecoverVideoAfterNetworkChange(data);
       if((now-lastClock).TotalSeconds>=5){link.Calibrate();lastClock=now;}
-     }catch(Exception e){link.DropConnection(settings.AutoConnect&&!manualStop);SetStatus("连接中断，正在等待副机："+e.Message);ScheduleRetry();Buttons();}
+     }catch(Exception e){
+      if(!manualStop&&!settings.AutoConnect)resumeUntil=DateTime.UtcNow.AddSeconds(ResumeSeconds);
+      link.DropConnection(!manualStop&&(settings.AutoConnect||DateTime.UtcNow<resumeUntil));SetStatus("连接中断，正在等待副机："+e.Message);ScheduleRetry();Buttons();
+     }
     }
-    if(!busy&&!link.Connected&&!manualStop&&settings.AutoConnect&&settings.LastId!=""&&now>=nextRetry){
+    if(!busy&&!link.Connected&&!manualStop&&(settings.AutoConnect||now<resumeUntil)&&settings.LastId!=""&&now>=nextRetry){
      string ip=settings.LastIp;
      // Snapshot discovered peers on the UI thread; avoid dictionary races.
      window.Dispatcher.Invoke(new Action(()=>{Peer p;if(peers.TryGetValue(settings.LastId,out p)&&now-p.Seen<TimeSpan.FromSeconds(12))ip=p.Ip;}));
      Connect(ip,"",settings.NativeResolution==true?0:settings.Width,settings.NativeResolution==true?0:settings.Height,settings.Fps,settings.BudgetMbps);
+    }
+    if(!busy&&!link.Connected&&resumeUntil!=DateTime.MinValue&&now>=resumeUntil){
+     resumeUntil=DateTime.MinValue;
+     // The receiver did not come back: release the retained display so windows
+     // return to the primary monitor, as an unattended disconnect would.
+     if(!manualStop&&!settings.AutoConnect){link.Disconnect();ClearTelemetry();SetStatus("副机 2 分钟内没有恢复，已停止重连并移除虚拟屏。点击“连接副机”重试。");Buttons();}
     }
    }Thread.Sleep(80);
   }
@@ -469,6 +510,7 @@ class App {
  }
  void Exit(Action after=null){
   if(exiting)return;exiting=true;manualStop=true;tray.Visible=false;tray.Dispose();
+  if(displayChanged!=null){SystemEvents.DisplaySettingsChanged-=displayChanged;displayChanged=null;}
   if(networkChanged!=null){NetworkChange.NetworkAddressChanged-=networkChanged;networkChanged=null;}
   Queue(()=>{try{if(link!=null)link.Dispose();if(server!=null)server.Dispose();if(discovery!=null)discovery.Dispose();}
    finally{stop=true;if(activation!=null)activation.Dispose();window.Dispatcher.BeginInvoke(new Action(()=>{window.Close();if(after!=null)after();else Application.Current.Shutdown();}));}});

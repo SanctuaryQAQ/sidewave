@@ -2,3 +2,4 @@
 *.png binary
 *.ico binary
 *.otf binary
+*.patch -text

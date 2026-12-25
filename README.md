@@ -14,7 +14,7 @@
 ## Highlights
 
 - **A real extended desktop.** The sender adds a virtual monitor; Windows treats the receiver as one more screen.
-- **GPU video path.** PyroWave wavelet encoding and decoding on the GPU, SDR 4:4:4 full range, 60 / 120 / 165 / 240 FPS.
+- **GPU video path.** PyroWave wavelet encoding and decoding on the GPU, SDR full range, 4:2:0 by default with an optional full-colour 4:4:4 mode, 60 / 120 / 165 / 240 FPS.
 - **Built for latency.** Captures desktop updates immediately, with optional changed-region frames, tearing-allowed presentation and a receiver hardware cursor.
 - **Paired and private.** TLS 1.2 control channel, one-time 16-character pairing code, credentials protected with Windows DPAPI, optional AES-256-GCM video.
 - **One file.** The same `SideWave.exe` sends or receives; LAN discovery, tray icon, start with Windows, Chinese and English UI.
@@ -55,9 +55,11 @@ Paired devices reconnect without a code. Closing the window keeps SideWave in th
 | --- | --- | --- |
 | Quality | Encoded-data budget of 400 / 600 / 750 / 900 Mbps; capped to 90% of the slower network adapter | 600 Mbps |
 | Video encryption | AES-256-GCM for video packets; off sends plaintext UDP with less overhead | Off |
-| Low latency display | Presents without waiting for vertical sync; tearing is possible | Off |
+| Low latency display | Presents without waiting for vertical sync; tearing is possible. When off, the receiver paces frames by capture time for a steadier cadence | Off |
 | Send changed regions only | Encodes only the part of the desktop that changed; full-screen motion still sends whole frames | Off |
 | Receiver hardware cursor | Draws the pointer with the receiver's own cursor instead of inside the video (experimental) | Off |
+| Full colour (4:4:4) | Sends colour at full resolution for crisper coloured small text, at about twice the data of the default 4:2:0 | Off |
+| Match pointer speed | Adjusts the pointer speed while it is on the second screen, so the mouse covers the same physical distance on both | On |
 | Packet loss protection (FEC) | Adds one parity fragment per packet to recover a single lost fragment | Off |
 | Send pacing | Spreads each frame's packets evenly at the link speed so a whole-frame burst does not overflow switch or router buffers | On |
 | Lower quality on packet loss | Reduces the per-frame data while the receiver keeps losing frames and raises it again once delivery is clean; undone if lowering it does not reduce loss | On |

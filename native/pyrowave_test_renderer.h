@@ -57,6 +57,7 @@ class Nv12Renderer {
         Check(device->CreateSamplerState(&sd,&planePoint));sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;Check(device->CreateSamplerState(&sd,&planeLinear));
     }
 public:
+    UINT swapBuffers=2;
     ~Nv12Renderer(){if(frameLatencyReady)CloseHandle(frameLatencyReady);}
     std::wstring adapterName;
     LUID adapterLuid{};
@@ -103,8 +104,12 @@ public:
         sc.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
 #endif
         fprintf(stderr,"Swapchain format: %u\n",unsigned(sc.BufferDesc.Format));
-        sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sc.BufferCount=2;sc.OutputWindow=hwnd;
+        sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sc.BufferCount=swapBuffers;sc.OutputWindow=hwnd;
         sc.Windowed=TRUE;sc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        // Without tearing, two buffers let a frame start rendering only after the
+        // previous one is on screen, so its cross-adapter copy often misses the
+        // next refresh. A third buffer lets it start on arrival.
+        if(waitablePresent&&!presentFlags){swapBuffers=3;sc.BufferCount=swapBuffers;}
         sc.Flags=waitablePresent?DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT:0;
         if(presentFlags)sc.Flags|=DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         D3D_FEATURE_LEVEL level;

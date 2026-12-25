@@ -97,12 +97,40 @@ void persistentPressure(int code){
  }
  injectedFailures=0;injectedCode=WSAENOBUFS;closesocket(tx);
 }
+// Every published frame is either sent or reported as replaced, by its id.
+void replacedFrames(){
+ SOCKET rx=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP),tx=WSASocketW(AF_INET,SOCK_DGRAM,IPPROTO_UDP,nullptr,0,WSA_FLAG_OVERLAPPED);
+ require(rx!=INVALID_SOCKET&&tx!=INVALID_SOCKET,"replacement sockets");
+ sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);int size=sizeof(address);
+ require(!bind(rx,reinterpret_cast<sockaddr*>(&address),size)&&!getsockname(rx,reinterpret_cast<sockaddr*>(&address),&size),"replacement address");
+ StageTraceWriter trace(L"");
+ {
+  DatagramSender sender(tx,address,20000,1,64,false,true,false,false,false,20,true,false,true,false,&trace);
+  constexpr uint32_t frames=40;
+  for(uint32_t frame=0;frame<frames;++frame){
+   std::vector<uint8_t> bytes(20000);std::vector<pyrowave_packet> packets(1);packets[0].size=20000;packets[0].offset=0;
+   sender.Publish(bytes,packets,1,frame,123,Clock::now(),SenderStageTimes{});
+  }
+  sender.Stop();std::vector<uint32_t> ids;sender.TakeReplaced(ids);
+  require(!sender.error.load(),"replacement send errors");
+  require(!ids.empty()&&ids.size()==sender.droppedFrames.load(),"every replacement is reported");
+  require(ids.size()+sender.totalSentFrames.load()==frames,"replaced and sent frames account for all");
+  require(ids.back()!=frames-1,"the newest frame is never replaced");
+  for(size_t i=1;i<ids.size();++i)require(ids[i]>ids[i-1],"replacements keep frame order");
+  sender.TakeReplaced(ids);require(ids.empty(),"replacements are reported once");
+  std::vector<SendLoadSample> load;sender.LoadSamples(load);
+  require(load.size()==sender.totalSentFrames.load()&&load.front().bytes==20000&&load.front().ms>=6.0,"send load samples");
+  std::printf("PASS: replaced=%llu sent=%llu\n",(unsigned long long)sender.droppedFrames.load(),(unsigned long long)sender.totalSentFrames.load());
+ }
+ closesocket(tx);closesocket(rx);
+}
 int main(){
  WSADATA data{};if(WSAStartup(MAKEWORD(2,2),&data))return 1;
  encryptedVideo=false;videoCrypto.SetEncrypted(false);
  try{run(false,false);run(true,false);run(false,true);run(true,true);run(false,false,true);run(false,false,false,true);run(true,false,false,false,true);
   run(true,false,false,false,true,3);run(true,true,false,false,false,3);run(false,false,false,true,false,3);
   injectedCode=WSAEWOULDBLOCK;run(true,false,false,false,true,3);injectedCode=WSAENOBUFS;
+  replacedFrames();
   persistentPressure(WSAENOBUFS);persistentPressure(WSAENETUNREACH);
  }catch(const std::exception&e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
  WSACleanup();return 0;

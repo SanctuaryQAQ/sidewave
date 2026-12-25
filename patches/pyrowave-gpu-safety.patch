@@ -1,0 +1,117 @@
+SideWave fixes on top of PyroWave a0d2e71 (applied by build.ps1).
+
+- Encoder payload buffer sized to the format's worst case (19 bytes per 4x2
+  group) instead of 2 bytes per pixel. Full-range noise exceeded the old
+  estimate; the quant pass then wrote past it, corrupting the buffers after it
+  and raising GPU MMU faults.
+- Vulkan robust buffer access on devices from pyrowave_create_device_by_compat,
+  so a remaining overrun cannot write other memory.
+- Encoder readback waits time out after 5 s and report an error instead of
+  returning on a lost device, so the sender exits rather than keep submitting
+  work that costs a GPU reset each time.
+
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 5489596..07c58c1 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -31,6 +31,12 @@ struct NullLogger : Util::LoggingInterface
+ 
+ static NullLogger null_logger;
+ 
++// An encode takes milliseconds. One that has not finished after this long ran
++// on a hung or lost device: fail the call so the caller stops submitting work.
++// Waiting without a result let a sender keep feeding a lost device, and every
++// submission then cost another GPU reset.
++static constexpr uint64_t EncodeWaitTimeoutNs = 5000000000ull;
++
+ extern "C" {
+ void pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
+ {
+@@ -133,7 +139,11 @@ pyrowave_result pyrowave_create_device_by_compat(
+ 		if (device_luid && memcmp(device_luid, ids.deviceLUID, VK_LUID_SIZE) != 0)
+ 			continue;
+ 
+-		ContextCreationFlags flags = CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT;
++		// Robust buffer access: a shader that indexes past a buffer must not write
++		// other memory. Without it, an overrun in the encoder raised GPU MMU faults
++		// that left the driver resetting the GPU every few seconds.
++		ContextCreationFlags flags = CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT |
++		                             CONTEXT_CREATION_ENABLE_ROBUSTNESS_2_BIT;
+ 		if (global_priority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
+ 			flags |= CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT;
+ 		else if (global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH)
+@@ -1553,8 +1563,8 @@ pyrowave_encoder_compute_num_packets_with_padding(
+ 	Util::set_thread_logging_interface(&null_logger);
+ 
+ 	auto &context = encoder->contexts[encoder->context];
+-	if (context.queued_fence)
+-		context.queued_fence->wait();
++	if (context.queued_fence && !context.queued_fence->wait_timeout(EncodeWaitTimeoutNs))
++		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	if (!context.queued_meta)
+ 		return PYROWAVE_ERROR_GENERIC;
+@@ -1583,8 +1593,8 @@ pyrowave_encoder_compute_num_critical_packets(
+ 	if (bands < 0 || bands > 4)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (context.queued_fence)
+-		context.queued_fence->wait();
++	if (context.queued_fence && !context.queued_fence->wait_timeout(EncodeWaitTimeoutNs))
++		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	if (!context.queued_meta)
+ 		return PYROWAVE_ERROR_GENERIC;
+@@ -1604,8 +1614,8 @@ pyrowave_encoder_packetize_with_padding(
+ 
+ 	auto &context = encoder->contexts[encoder->context];
+ 
+-	if (context.queued_fence)
+-		context.queued_fence->wait();
++	if (context.queued_fence && !context.queued_fence->wait_timeout(EncodeWaitTimeoutNs))
++		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	if (!context.queued_meta || !context.queued_bitstream)
+ 		return PYROWAVE_ERROR_GENERIC;
+@@ -1629,8 +1639,8 @@ pyrowave_encoder_get_mapped_raw_bitstream(
+ 
+ 	auto &context = encoder->contexts[encoder->context];
+ 
+-	if (context.queued_fence)
+-		context.queued_fence->wait();
++	if (context.queued_fence && !context.queued_fence->wait_timeout(EncodeWaitTimeoutNs))
++		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	if (!context.queued_meta || !context.queued_bitstream)
+ 		return PYROWAVE_ERROR_GENERIC;
+@@ -1664,8 +1674,8 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
+ 
+ 	auto &context = encoder->contexts[encoder->context];
+ 
+-	if (context.queued_fence)
+-		context.queued_fence->wait();
++	if (context.queued_fence && !context.queued_fence->wait_timeout(EncodeWaitTimeoutNs))
++		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	if (!context.queued_meta)
+ 		return PYROWAVE_ERROR_GENERIC;
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 571ec72..28807d3 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -191,8 +191,13 @@ void Encoder::Impl::init_block_meta()
+ 	meta_buffer = device->create_buffer(info);
+ 	device->set_name(*meta_buffer, "meta-buffer");
+ 
+-	// Worst case estimate.
+-	info.size = aligned_width * aligned_height * 2;
++	// Worst case. Each 8x8 block is coded by eight 4x2 groups, and a group writes
++	// at most a sign byte, 15 quality planes (Q_PLANES_BITS) and 3 coded planes:
++	// 19 bytes, after the 8-byte counter header. The former estimate of 2 bytes
++	// per pixel is exceeded by full-range noise, and wavelet_quant then wrote past
++	// this buffer into the ones allocated after it.
++	info.size = std::max<VkDeviceSize>(VkDeviceSize(aligned_width) * aligned_height * 2,
++	                                   8 + VkDeviceSize(block_count_8x8) * 8 * 19);
+ 	payload_data = device->create_buffer(info);
+ 	device->set_name(*payload_data, "payload-data");
+ 

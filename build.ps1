@@ -13,6 +13,12 @@ if($UseExistingEngineBuild){
  }
  & git -C $vendor checkout a0d2e71e98b85f6a23f62407df21a39e9745b875
  if($LASTEXITCODE){throw 'Cannot select pinned PyroWave commit'}
+ # SideWave's fixes on top of the pinned commit; see the patch header. Applied once.
+ foreach($name in 'pyrowave-gpu-safety.patch','pyrowave-quality-floor.patch'){
+  $patch=Join-Path $root "patches\$name"
+  cmd /c "git -C `"$vendor`" apply --reverse --check `"$patch`" 2>nul"
+  if($LASTEXITCODE){& git -C $vendor apply $patch;if($LASTEXITCODE){throw "Cannot apply $name"}}
+ }
  $granite=Join-Path $vendor 'Granite'
  if(-not(Test-Path (Join-Path $granite '.git'))){
   & git clone --no-checkout https://github.com/Themaister/Granite.git $granite

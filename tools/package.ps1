@@ -44,8 +44,8 @@ function Save-PackageArtifact([string]$Path){
  $hashes|Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ASCII
  & (Join-Path $PSScriptRoot 'publish_release.ps1') -SourceDirectory $out -ReleaseRoot $dist
  $out=Join-Path $dist 'SideWave'
- Save-PackageArtifact (Join-Path $dist 'SideWave-0.2.zip')
- Compress-Archive -Path $out -DestinationPath (Join-Path $dist 'SideWave-0.2.zip')
+ Save-PackageArtifact (Join-Path $dist 'SideWave-0.3.zip')
+ Compress-Archive -Path $out -DestinationPath (Join-Path $dist 'SideWave-0.3.zip')
  Save-PackageArtifact (Join-Path $dist 'SideWave.exe')
  & (Join-Path $PSScriptRoot 'build_single.ps1') -BundleDirectory $out -Output (Join-Path $dist 'SideWave.exe')
  } finally {
@@ -71,5 +71,5 @@ $sourceHashes=Get-ChildItem $source -Recurse -File|Where-Object {$_.Name -ne 'SH
  "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.FullName.Substring($source.Length+1))"
 }
 $sourceHashes|Set-Content (Join-Path $source 'SHA256SUMS.txt') -Encoding ASCII
-Save-PackageArtifact (Join-Path $dist 'SideWave-Source-0.2.zip')
-Compress-Archive -Path $source -DestinationPath (Join-Path $dist 'SideWave-Source-0.2.zip')
+Save-PackageArtifact (Join-Path $dist 'SideWave-Source-0.3.zip')
+Compress-Archive -Path $source -DestinationPath (Join-Path $dist 'SideWave-Source-0.3.zip')

@@ -124,10 +124,15 @@ void replacedFrames(){
  }
  closesocket(tx);closesocket(rx);
 }
+void jsonSections(){
+ JsonText<64> json;json.Add("\"a\":%d",1);json.Add("\"long\":\"%s\"","0123456789012345678901234567890123456789012345678901234567890");json.Add("\"b\":%d",2);
+ require(std::string(json.Finish())=="{\"a\":1,\"b\":2}\n"&&json.FinishedLength()==14,"a section that does not fit is left out whole");
+ JsonText<64> first;first.Add("%s","0123456789012345678901234567890123456789012345678901234567890");require(std::string(first.Finish())=="{}\n","an empty object stays valid");
+}
 int main(){
  WSADATA data{};if(WSAStartup(MAKEWORD(2,2),&data))return 1;
  encryptedVideo=false;videoCrypto.SetEncrypted(false);
- try{run(false,false);run(true,false);run(false,true);run(true,true);run(false,false,true);run(false,false,false,true);run(true,false,false,false,true);
+ try{jsonSections();run(false,false);run(true,false);run(false,true);run(true,true);run(false,false,true);run(false,false,false,true);run(true,false,false,false,true);
   run(true,false,false,false,true,3);run(true,true,false,false,false,3);run(false,false,false,true,false,3);
   injectedCode=WSAEWOULDBLOCK;run(true,false,false,false,true,3);injectedCode=WSAENOBUFS;
   replacedFrames();

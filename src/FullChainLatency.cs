@@ -50,8 +50,8 @@ static class FullChainLatency {
   dynamic task=service.GetFolder("\\").RegisterTaskDefinition(TaskName,definition,6,Sid,null,3,acl);task.Run(null);return 0;
  }
  sealed class Target:IDisposable {
-  public int Pid;public string Runtime;public Process Receiver;public MemoryMappedFile Map;public MemoryMappedViewAccessor View;
-  public void Dispose(){if(View!=null)View.Dispose();if(Map!=null)Map.Dispose();if(Receiver!=null)Receiver.Dispose();}
+  public int Pid;public string Runtime;public Process Receiver;public FileStream File;public MemoryMappedFile Map;public MemoryMappedViewAccessor View;
+  public void Dispose(){if(View!=null)View.Dispose();if(Map!=null)Map.Dispose();if(File!=null)File.Dispose();if(Receiver!=null)Receiver.Dispose();}
  }
  static Target Find(){
   var owner=Json.Read(File.ReadAllText(OwnerFile));int pid=Json.I(owner,"pid"),session=Json.I(owner,"session");
@@ -61,9 +61,9 @@ static class FullChainLatency {
   foreach(string file in Directory.EnumerateFiles(runtime,"display-timing-*.bin")){
    Target target=null;
    try{
-    var stream=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite|FileShare.Delete);
-    if(stream.Length!=Bytes){stream.Dispose();continue;}
-    target=new Target{Runtime=runtime};target.Map=MemoryMappedFile.CreateFromFile(stream,null,Bytes,MemoryMappedFileAccess.ReadWrite,null,HandleInheritability.None,false);target.View=target.Map.CreateViewAccessor(0,Bytes,MemoryMappedFileAccess.ReadWrite);
+    target=new Target{Runtime=runtime,File=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite|FileShare.Delete)};
+    if(target.File.Length!=Bytes){target.Dispose();continue;}
+    target.Map=MemoryMappedFile.CreateFromFile(target.File,null,Bytes,MemoryMappedFileAccess.ReadWrite,null,HandleInheritability.None,false);target.View=target.Map.CreateViewAccessor(0,Bytes,MemoryMappedFileAccess.ReadWrite);
     if(target.View.ReadUInt32(0)!=0x50594c54||target.View.ReadUInt32(4)!=1||target.View.ReadUInt32(12)!=Slots){target.Dispose();continue;}
     target.Pid=(int)target.View.ReadUInt32(8);target.Receiver=Process.GetProcessById(target.Pid);
     if(target.Receiver.HasExited||target.Receiver.ProcessName!="SideWave-Receiver"||target.Receiver.SessionId!=session||!Owned(target.Receiver)){target.Dispose();continue;}
@@ -139,7 +139,7 @@ static class FullChainLatency {
     if(!File.Exists(OwnerFile)){if(capture!=null){capture.Dispose();capture=null;}if(Stopwatch.GetTimestamp()-missing>15*Stopwatch.Frequency)break;Thread.Sleep(500);continue;}
     Target next=Find();if(next==null){if(capture!=null&&!capture.Alive){capture.Dispose();capture=null;}Thread.Sleep(500);continue;}missing=Stopwatch.GetTimestamp();
     if(capture!=null&&capture.Alive&&capture.Pid==next.Pid){next.Dispose();}else{if(capture!=null)capture.Dispose();capture=new Capture(next);Paths.Log("display-latency","System display sampler started for receiver "+next.Pid);}
-   }catch(Exception e){Paths.Log("display-latency",e.Message);if(capture!=null){capture.Dispose();capture=null;}if(Stopwatch.GetTimestamp()-missing>15*Stopwatch.Frequency)break;}
+   }catch(Exception e){Paths.Log("display-latency",e.Message);if(capture!=null){try{capture.Dispose();}catch(Exception error){Paths.Log("display-latency",error.Message);}capture=null;}if(Stopwatch.GetTimestamp()-missing>15*Stopwatch.Frequency)break;}
    Thread.Sleep(500);
   }}finally{if(capture!=null)capture.Dispose();}return 0;
  }

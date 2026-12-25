@@ -6,6 +6,7 @@
 #include <string>
 #include <set>
 #include <cstdio>
+#include <functional>
 #pragma comment(lib,"swdevice.lib")
 #pragma comment(lib,"cfgmgr32.lib")
 #pragma comment(lib,"user32.lib")
@@ -15,7 +16,8 @@ void WINAPI Created(HSWDEVICE,HRESULT r,void*c,PCWSTR){auto*s=(CreatedState*)c;s
 void Write(const std::wstring&path,const std::wstring&value){
  std::wstring tmp=path+L".tmp";HANDLE f=CreateFileW(tmp.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);
  if(f==INVALID_HANDLE_VALUE)return;DWORD n;WriteFile(f,value.data(),DWORD(value.size()*2),&n,nullptr);CloseHandle(f);
- MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
+ // SideWave may be reading the old status at this moment; a lost READY would look like a dead driver.
+ for(int attempt=0;attempt<50&&!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);++attempt)Sleep(20);
 }
 std::wstring SettingsPath(){
  wchar_t dir[MAX_PATH];DWORD size=sizeof(dir);
@@ -54,7 +56,7 @@ std::set<std::wstring> Displays(){
 }
 bool Apply(const std::wstring&name,DWORD w,DWORD h,DWORD hz,const std::wstring&status,int id){
  DEVMODEW m{};m.dmSize=sizeof(m);
- if(!EnumDisplaySettingsExW(name.c_str(),ENUM_CURRENT_SETTINGS,&m,0))return false;
+ if(!EnumDisplaySettingsExW(name.c_str(),ENUM_CURRENT_SETTINGS,&m,0)){Write(status,L"ERROR|DISPLAY_LOST|"+std::to_wstring(id));return false;}
  DWORD actualHz=m.dmDisplayFrequency;
  bool sameSize=m.dmPelsWidth==w&&m.dmPelsHeight==h;
  if(sameSize&&actualHz==hz){
@@ -73,6 +75,18 @@ bool Apply(const std::wstring&name,DWORD w,DWORD h,DWORD hz,const std::wstring&s
   Write(status,L"ERROR|MODE_READBACK|"+std::to_wstring(id));return false;
  }
  Write(status,L"READY|"+name+L"|"+std::to_wstring(w)+L"|"+std::to_wstring(h)+L"|"+std::to_wstring(actual.dmDisplayFrequency)+L"|"+std::to_wstring(id));return true;
+}
+// Serves mode changes until SideWave asks to stop or exits; true when the display was lost instead.
+bool Serve(const std::wstring&path,HANDLE parent,const std::function<bool()>&lost,const std::function<void(DWORD,DWORD,DWORD,int)>&change){
+ std::wstring stop=path+L".stop",mode=path+L".mode";
+ while(GetFileAttributesW(stop.c_str())==INVALID_FILE_ATTRIBUTES&&(!parent||WaitForSingleObject(parent,0)==WAIT_TIMEOUT)){
+  if(lost()){Write(path,L"ERROR|DISPLAY_LOST");return true;}
+  FILE*f=_wfopen(mode.c_str(),L"rt");if(f){
+   int id=0;unsigned w=0,h=0,hz=0;int n=fscanf(f,"%d|%u|%u|%u",&id,&w,&h,&hz);fclose(f);DeleteFileW(mode.c_str());
+   if(n==4&&id>0&&w>=640&&w<=3840&&h>=480&&h<=2160&&(hz==60||hz==120||hz==165||hz==240))change(w,h,hz,id);
+  }Sleep(50);
+ }
+ DeleteFileW(stop.c_str());return false;
 }
 // Control interface of a persistent LanScreen adapter; keep in sync with LanScreenControl.h of the
 // LanScreen driver. Such an adapter is installed once and stays loaded, so a session only plugs a
@@ -137,25 +151,16 @@ int RunPersistent(const std::wstring&path,const std::wstring&deviceId,DWORD w,DW
  if(!beat){Write(path,L"ERROR|HEARTBEAT");code=2;}
  else if((display=LanScreenDisplay()).empty()){Write(path,L"ERROR|DISPLAY_ENUMERATION");code=3;}
  else if(!Apply(display,w,h,hz,path,0))code=4;
- else{
-  std::wstring stop=path+L".stop",mode=path+L".mode";
-  while(GetFileAttributesW(stop.c_str())==INVALID_FILE_ATTRIBUTES&&(!parent||WaitForSingleObject(parent,0)==WAIT_TIMEOUT)){
-   if(l.lost){Write(path,L"ERROR|DISPLAY_LOST");code=6;break;}
-   FILE*f=_wfopen(mode.c_str(),L"rt");if(f){
-    int id=0;unsigned nw=0,nh=0,nr=0;int n=fscanf(f,"%d|%u|%u|%u",&id,&nw,&nh,&nr);fclose(f);DeleteFileW(mode.c_str());
-    if(n==4&&id>0&&nw>=640&&nw<=3840&&nh>=480&&nh<=2160&&(nr==60||nr==120||nr==165||nr==240)){
-     // The driver keeps the monitor when it already offers the mode and re-plugs it otherwise.
-     if(!Plug(l,nw,nh,nr,reused))Write(path,L"ERROR|MODE_UNAVAILABLE|"+std::to_wstring(id));
-     else if(!reused&&(display=LanScreenDisplay()).empty())Write(path,L"ERROR|DISPLAY_ENUMERATION|"+std::to_wstring(id));
-     else Apply(display,nw,nh,nr,path,id);
-    }
-   }Sleep(50);
-  }
- }
+ else if(Serve(path,parent,[&]{return l.lost!=0;},[&](DWORD nw,DWORD nh,DWORD nr,int id){
+   // The driver keeps the monitor when it already offers the mode and re-plugs it otherwise.
+   if(!Plug(l,nw,nh,nr,reused))Write(path,L"ERROR|MODE_UNAVAILABLE|"+std::to_wstring(id));
+   else if(!reused&&(display=LanScreenDisplay()).empty())Write(path,L"ERROR|DISPLAY_ENUMERATION|"+std::to_wstring(id));
+   else Apply(display,nw,nh,nr,path,id);
+  }))code=6;
  if(beat){SetEvent(l.stop);WaitForSingleObject(beat,5000);CloseHandle(beat);}
  if(l.stop)CloseHandle(l.stop);
  Send(l,LsUnplug);DeleteCriticalSection(&l.lock);CloseHandle(l.control);
- if(parent)CloseHandle(parent);DeleteFileW((path+L".stop").c_str());return code;
+ if(parent)CloseHandle(parent);return code;
 }
 int wmain(int argc,wchar_t**argv){
  std::wstring path,backend=L"vdd",deviceId;DWORD w=2560,h=1440,hz=120,parentId=0;
@@ -194,12 +199,6 @@ int wmain(int argc,wchar_t**argv){
  }
  if(display.empty()){Write(path,L"ERROR|DISPLAY_ENUMERATION");SwDeviceClose(device);return 3;}
  if(!Apply(display,w,h,hz,path,0)){SwDeviceClose(device);return 4;}
- std::wstring stop=path+L".stop",mode=path+L".mode";
- while(GetFileAttributesW(stop.c_str())==INVALID_FILE_ATTRIBUTES&&(!parent||WaitForSingleObject(parent,0)==WAIT_TIMEOUT)){
-  FILE*f=_wfopen(mode.c_str(),L"rt");if(f){
-   int id=0;unsigned nw=0,nh=0,nr=0;int n=fscanf(f,"%d|%u|%u|%u",&id,&nw,&nh,&nr);fclose(f);DeleteFileW(mode.c_str());
-   if(n==4&&id>0&&nw>=640&&nw<=3840&&nh>=480&&nh<=2160&&(nr==60||nr==120||nr==165||nr==240))Apply(display,nw,nh,nr,path,id);
-  }Sleep(50);
- }
- SwDeviceClose(device);if(parent)CloseHandle(parent);DeleteFileW(stop.c_str());return 0;
+ Serve(path,parent,[]{return false;},[&](DWORD nw,DWORD nh,DWORD nr,int id){Apply(display,nw,nh,nr,path,id);});
+ SwDeviceClose(device);if(parent)CloseHandle(parent);return 0;
 }

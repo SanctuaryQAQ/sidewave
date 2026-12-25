@@ -24,7 +24,7 @@ function Save-PackageArtifact([string]$Path){
  $out=Join-Path $staging 'SideWave'
  New-Item -ItemType Directory -Path $out -Force|Out-Null
  try {
- $files=@('SideWave.exe','MainWindow.xaml','app.png','app.ico','host.png','client.png','host.ico','client.ico','libpyrowave-shared-1.dll')
+ $files=@('SideWave.exe','MainWindow.xaml','app.png','app.ico','host.ico','client.ico','libpyrowave-shared-1.dll')
  $files+=@('SideWave-Sender.exe','SideWave-Receiver.exe','SideWave-Display.exe','Install-Driver.ps1','Install-Network.ps1','Inspect-System.ps1')
  $files+='PresentMon.exe'
  foreach($f in $files){

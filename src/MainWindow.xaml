@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="SideWave" Width="1000" Height="664" MinWidth="920" MinHeight="560"
+ Title="SideWave" Width="1000" Height="712" MinWidth="920" MinHeight="560"
  Background="#141414" Foreground="#F3F3F3" FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI" FontSize="14"
  UseLayoutRounding="True" SnapsToDevicePixels="True" ToolTipService.ShowDuration="30000"
  TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="Auto" TextOptions.TextHintingMode="Auto"
@@ -280,7 +280,8 @@
   </Grid.RowDefinitions>
 
   <!-- 顶部：身份 + 模式切换 -->
-  <DockPanel Margin="0,0,0,14">
+  <!-- 44 + 16 是整像素（125% 缩放下为 75），底边不会被取整裁掉 -->
+  <DockPanel Margin="0,0,0,16">
    <Border DockPanel.Dock="Right" Background="{StaticResource Card}" BorderBrush="{StaticResource CardBorder}" BorderThickness="1" CornerRadius="11" Padding="3" VerticalAlignment="Center">
     <StackPanel Orientation="Horizontal">
      <Button Name="SendMode" Content="发送模式" Style="{StaticResource SegmentButton}"/>
@@ -310,7 +311,7 @@
        </DockPanel>
        <Border Grid.Row="1" Margin="0,12,0,14" MinHeight="96" Background="{StaticResource Inset}" BorderBrush="{StaticResource InsetBorder}" BorderThickness="1" CornerRadius="10">
         <Grid>
-         <ListBox Name="Devices" Background="Transparent" BorderThickness="0" Foreground="{StaticResource Text}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+         <ListBox Name="Devices" MaxHeight="180" Background="Transparent" BorderThickness="0" Foreground="{StaticResource Text}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
           <ListBox.ItemTemplate><DataTemplate>
            <DockPanel>
             <Border DockPanel.Dock="Right" Background="#242424" CornerRadius="6" Padding="9,3" VerticalAlignment="Center" Margin="12,0,0,0">

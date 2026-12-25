@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -23,6 +24,9 @@ static class Json {
  public static string S(Dictionary<string,object>d,string k,string v=""){object o;return d.TryGetValue(k,out o)&&o!=null?Convert.ToString(o):v;}
  public static int I(Dictionary<string,object>d,string k,int v=0){int n;return int.TryParse(S(d,k),out n)?n:v;}
  public static long L(Dictionary<string,object>d,string k){long n;return long.TryParse(S(d,k),out n)?n:0;}
+ // Strict variants for requests: a missing field keeps its default, a wrong type is refused.
+ public static bool Flag(Dictionary<string,object>d,string k,bool v){object o;if(!d.TryGetValue(k,out o))return v;if(o is bool)return (bool)o;throw new IOException("Expected boolean: "+k);}
+ public static int Int(Dictionary<string,object>d,string k,int v){object o;if(!d.TryGetValue(k,out o))return v;if(o is int)return (int)o;throw new IOException("Expected integer: "+k);}
 }
 static class Paths {
  public static readonly string Root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SideWave");
@@ -38,11 +42,23 @@ static class Paths {
    foreach(string file in Directory.GetFiles(legacy))if(!new[]{".log",".tmp"}.Contains(Path.GetExtension(file).ToLowerInvariant()))File.Copy(file,Path.Combine(Root,Path.GetFileName(file)),false);
   }catch(Exception e){Log("startup","Could not copy earlier settings: "+e.Message);}
  }
- public static void Atomic(string path,string value){lock(atomicGate){
-  string temp=path+".tmp";File.WriteAllText(temp,value,new UTF8Encoding(false));
-  for(int i=0;i<8;i++){if(Native.MoveFileEx(temp,path,1))return;Thread.Sleep(10);}
+ // durable: on disk before the old file is replaced, so a power loss or a hung PC leaves
+ // either the old or the new content. Statistics written every second do not need that.
+ public static void Atomic(string path,string value,bool durable=false){Atomic(path,new UTF8Encoding(false).GetBytes(value),durable);}
+ public static void Atomic(string path,byte[] value,bool durable){lock(atomicGate){
+  string temp=path+".tmp";
+  using(var f=new FileStream(temp,FileMode.Create,FileAccess.Write,FileShare.Read)){f.Write(value,0,value.Length);if(durable)f.Flush(true);}
+  for(int i=0;i<8;i++){if(Native.MoveFileEx(temp,path,durable?9:1))return;Thread.Sleep(10);}
   try{File.Delete(temp);}catch{}throw new IOException("无法更新配置或诊断文件："+Path.GetFileName(path));
  }}
+ // Runtime folders of earlier runs that were killed or lost with the power.
+ public static void CleanupStaleSessions(){
+  try{foreach(string folder in Directory.GetDirectories(Path.Combine(Root,"sessions"))){
+   int pid;if(!int.TryParse(Path.GetFileName(folder).Split('-')[0],out pid)||Running(pid))continue;
+   try{Directory.Delete(folder,true);}catch(IOException){}catch(UnauthorizedAccessException){}
+  }}catch(Exception e){Log("app","Stale session cleanup: "+e.Message);}
+ }
+ static bool Running(int pid){try{using(var p=Process.GetProcessById(pid))return p.ProcessName.StartsWith("SideWave",StringComparison.OrdinalIgnoreCase)||pid==Process.GetCurrentProcess().Id;}catch(ArgumentException){return false;}catch{return true;}}
  public static void CleanupSession(){
   try{string parent=Path.GetFullPath(Path.Combine(Root,"sessions"))+Path.DirectorySeparatorChar;
    string current=Path.GetFullPath(Runtime);
@@ -64,7 +80,7 @@ class Settings {
  public string DeviceId=Guid.NewGuid().ToString("N");
  public string LastId="",LastIp="",LastPin="";
  public bool AutoConnect=true,StartWithWindows=false;
- public bool? NativeResolution;
+ public bool? NativeResolution=null;
  public bool VideoEncryption=false;
  public bool AllowTearing=false;
  public bool PacketProtection=false;
@@ -102,13 +118,23 @@ class Settings {
  public int Width=2560,Height=1440,Fps=120,BudgetMbps=600;
  public string Backend="vdd";
  public Dictionary<string,string> Peers=new Dictionary<string,string>();
+ // Options a running stream has to be restarted for. Local control uses the same names in camelCase.
+ static readonly FieldInfo[] StreamFields=new[]{"VideoEncryption","PacketProtection","ProtectionPacketBytes","SendPacingMbps","CaptureBackpressure","PipelinedSend","SkipImmediateSend","PartialFrames","Chroma444","ClientCursor","CaptureOnUpdate","RioSend","RioReceive","ReceiveCpu","UdpSegmentation","ConnectedUdp","SendBufferBytes","SendWindow","AllowTearing"}.Select(n=>typeof(Settings).GetField(n)).ToArray();
+ public static string ControlName(FieldInfo f){return Char.ToLowerInvariant(f.Name[0])+f.Name.Substring(1);}
+ public static IEnumerable<FieldInfo> StreamOptions{get{return StreamFields;}}
+ public void CopyStreamOptions(Settings from){foreach(var f in StreamFields)f.SetValue(this,f.GetValue(from));}
+ public string StreamKey(){return String.Join("|",StreamFields.Select(f=>f.GetValue(this)));}
+ static Settings Parse(string path){var value=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(path));if(value==null)throw new IOException("配置内容为空。");return value;}
  public static Settings Load(string role){
   string path=Path.Combine(Paths.Root,role+".json");
-  try{var value=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(path));if(value==null)throw new IOException("配置内容为空。");return value;}
+  try{return Parse(path);}
   catch(FileNotFoundException){return new Settings();}catch(DirectoryNotFoundException){return new Settings();}
-  catch(Exception e){throw new IOException("无法读取 "+role+" 配置，请打开诊断。原有配对不会被覆盖。",e);}
+  catch(Exception e){
+   try{var value=Parse(path+".bak");Paths.Log("startup",role+" settings unreadable ("+e.Message+"); restored the last good copy.");return value;}catch{}
+   throw new IOException("无法读取 "+role+" 配置，请打开诊断。原有配对不会被覆盖。",e);
+  }
  }
- public void Save(string role){lock(sync)Paths.Atomic(Path.Combine(Paths.Root,role+".json"),Json.Write(this));}
+ public void Save(string role){lock(sync){string path=Path.Combine(Paths.Root,role+".json"),text=Json.Write(this);Paths.Atomic(path,text,true);Paths.Atomic(path+".bak",text,true);}}
  public void ForgetTokens(string role){lock(sync){Peers.Clear();LastId="";LastPin="";LastIp="";Save(role);}}
  public void SaveToken(string id,byte[] token){
   lock(sync)Peers[id]=Convert.ToBase64String(ProtectedData.Protect(token,null,DataProtectionScope.CurrentUser));
@@ -140,14 +166,14 @@ static class Secrets {
  }
  public static X509Certificate2 Certificate(){
   string p=Path.Combine(Paths.Root,"client-cert.dpapi");
-  if(File.Exists(p))return new X509Certificate2(ProtectedData.Unprotect(File.ReadAllBytes(p),null,DataProtectionScope.CurrentUser),"",X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet);
+  if(File.Exists(p))return new X509Certificate2(ProtectedData.Unprotect(File.ReadAllBytes(p),null,DataProtectionScope.CurrentUser),"",X509KeyStorageFlags.UserKeySet);
   using(var rsa=RSA.Create(2048)){
    var req=new CertificateRequest("CN=SideWave LAN client",rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
    req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false,false,0,true));
    req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature,true));
    using(var cert=req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-2),DateTimeOffset.UtcNow.AddYears(10))){
-    byte[] pfx=cert.Export(X509ContentType.Pfx,"");File.WriteAllBytes(p,ProtectedData.Protect(pfx,null,DataProtectionScope.CurrentUser));
-    return new X509Certificate2(pfx,"",X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet);
+    byte[] pfx=cert.Export(X509ContentType.Pfx,"");Paths.Atomic(p,ProtectedData.Protect(pfx,null,DataProtectionScope.CurrentUser),true);
+    return new X509Certificate2(pfx,"",X509KeyStorageFlags.UserKeySet);
    }
   }
  }
@@ -208,7 +234,7 @@ class Discovery:IDisposable {
     if(p.Width<640||p.Width>7680||p.Height<480||p.Height>4320)continue;
     var handler=Found;if(handler!=null)handler(p);
    }
-  }catch(SocketException){if(socket.Client==null)break;}catch(ObjectDisposedException){break;}catch{}}
+  }catch(SocketException e){if(stop||socket.Client==null)break;if(e.SocketErrorCode!=SocketError.TimedOut&&e.SocketErrorCode!=SocketError.ConnectionReset)Thread.Sleep(200);}catch(ObjectDisposedException){break;}catch{}}
  }
  public void Scan(string manual=""){
   byte[] b=Encoding.UTF8.GetBytes(Json.Write(new{type="find",protocol=1,id=id}));
@@ -252,14 +278,17 @@ class EngineExitState {
  public string Summary(int pid,int code){lock(Gate)return "Video component exited: pid="+pid+" code="+code+" (0x"+unchecked((uint)code).ToString("X8")+") intentional="+Intentional+(LastError==""?"":" last stderr: "+LastError);}
 }
 class Engine:IDisposable {
- Process process;readonly string exe;readonly string role;EngineExitState diagnostic=new EngineExitState();
- public string ExitDiagnostic{get{
-  var run=diagnostic;var current=run.Process;if(current==null)return "";
+ readonly object gate=new object();bool disposed;
+ volatile Process process;readonly string exe;readonly string role;EngineExitState diagnostic=new EngineExitState();
+ public string ExitDiagnostic{get{return Describe(diagnostic);}}
+ // Exit summary of a finished run, logged once; empty while it is running.
+ string Describe(EngineExitState run){
+  var current=run.Process;if(current==null)return "";
   try{if(!current.HasExited)return "";int code=current.ExitCode;
    run.Drain();lock(run.Gate){string summary=run.Summary(current.Id,code);
     if(!run.Logged){run.Logged=true;Paths.Log(role,summary);}return summary;}
   }catch{return "";}
- }}
+ }
  public bool Alive{get{var current=process;if(current==null)return false;try{return !current.HasExited;}catch{return false;}}}
  public int Pid{get{var current=process;if(current==null)return 0;try{return current.HasExited?0:current.Id;}catch{return 0;}}}
  public int? ExitCode{get{var current=process;if(current==null)return null;try{return current.HasExited?(int?)current.ExitCode:null;}catch{return null;}}}
@@ -275,34 +304,44 @@ class Engine:IDisposable {
   // Each process owns its diagnostics; late callbacks from a disposed run
   // must never overwrite the restarted sender's last error.
   var run=new EngineExitState();diagnostic=run;
-  process=new Process{StartInfo=si};
-  run.Process=process;
-  process.ErrorDataReceived+=(s,e)=>{run.Error(e.Data);if(e.Data!=null)Paths.Log(role,e.Data);};
-  process.OutputDataReceived+=(s,e)=>{};process.Start();
+  var child=new Process{StartInfo=si};
+  run.Process=child;
+  child.ErrorDataReceived+=(s,e)=>{run.Error(e.Data);if(e.Data!=null)Paths.Log(role,e.Data);};
+  child.OutputDataReceived+=(s,e)=>{};
+  lock(gate){if(disposed)throw new ObjectDisposedException(role);child.Start();process=child;}
   // Explicitly choose the streaming engine's scheduling class. Scheduled
   // launchers can otherwise propagate BelowNormal into capture and rendering.
-  try{process.PriorityClass=ProcessPriorityClass.High;}catch(Exception e){Paths.Log(role,"Native scheduling priority unavailable: "+e.Message);}
-  process.BeginErrorReadLine();process.BeginOutputReadLine();
-  if(!ChildJob.Attach(process)){process.Kill();process.WaitForExit();throw new Exception("无法建立视频组件的自动清理任务。");}
+  try{child.PriorityClass=ProcessPriorityClass.High;}catch(Exception e){Paths.Log(role,"Native scheduling priority unavailable: "+e.Message);}
+  child.BeginErrorReadLine();child.BeginOutputReadLine();
+  // A component that already failed cannot join the job; Ensure reports why it exited.
+  if(!ChildJob.Attach(child)&&!child.HasExited){Stop();throw new Exception("无法建立视频组件的自动清理任务。");}
  }
  public void Ensure(){if(!Alive)throw new Exception("视频组件已退出。"+ExitDiagnostic);}
  // Runtime adjustment for a running engine; a line it does not know is ignored.
  public void Command(string line){
-  try{if(process!=null&&!process.HasExited){process.StandardInput.WriteLine(line);process.StandardInput.Flush();}}
+  var current=process;
+  try{if(current!=null&&!current.HasExited){current.StandardInput.WriteLine(line);current.StandardInput.Flush();}}
   catch(Exception e){Paths.Log(role,"Engine command failed: "+e.Message);}
  }
+ // Called by the owner and, on exit, by another thread: only one of them gets the process.
  public void Stop(){
-  if(process==null)return;
-  // An already exited process failed before Stop was requested. Keep that
-  // distinction when Apply/cleanup subsequently disposes its handle.
-  bool alive=Alive;if(alive)lock(diagnostic.Gate)diagnostic.Intentional=true;
-  try{if(!process.HasExited){process.CloseMainWindow();if(!process.WaitForExit(1200))process.Kill();process.WaitForExit(3000);}}catch{}
-  string exitSummary=ExitDiagnostic;
-  process.Dispose();process=null;
+  Process current;EngineExitState run;lock(gate){current=process;run=diagnostic;process=null;}
+  if(current==null)return;
+  try{
+   // An already exited process failed before Stop was requested; keep that distinction in the log.
+   if(!current.HasExited){
+    lock(run.Gate)run.Intentional=true;
+    // The receiver closes through its window, the windowless sender on request.
+    if(!current.CloseMainWindow())current.StandardInput.WriteLine("quit");
+    if(!current.WaitForExit(1200))current.Kill();current.WaitForExit(3000);
+   }
+  }catch{try{if(!current.HasExited){current.Kill();current.WaitForExit(3000);}}catch{}}
+  Describe(run);current.Dispose();
  }
- public void Dispose(){Stop();}
+ public void Dispose(){lock(gate)disposed=true;Stop();}
  public static string Q(string s){if(s.Contains("\"")||s.Contains("\0"))throw new ArgumentException();return "\""+s+"\"";}
 }
+// Decides when failed video components (sender or receiver) are restarted.
 // A short-lived successful restart must not reset the crash-loop budget.
 // Explicit user Apply/Stop resets it; sustained healthy video resets it later.
 // GPU faults are counted apart and survive healthy video: each one may have
@@ -311,6 +350,8 @@ class Engine:IDisposable {
 // restart after one first gives the driver time to recover.
 class VideoRecovery {
  public const int GpuFaultWindowMinutes=30,GpuRecoverySeconds=10;
+ // Exit code of a receiver whose display device was lost.
+ public const int ReceiverDeviceLost=9;
  public int Attempts{get;private set;}
  public bool Pending{get;private set;}
  public bool GpuStopped{get;private set;}
@@ -418,7 +459,8 @@ class DisplayLease:IDisposable {
    // Without this check a missing driver only surfaces as a vague error after a long wait.
    if(backend=="vdd"&&Directory.GetDirectories(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"System32","DriverStore","FileRepository"),"mttvdd.inf_*").Length==0)
     throw new IOException("未安装虚拟显示驱动。请点击“虚拟屏驱动”完成安装后再连接。");
-   request=0;
+   // A component that ended leaves its last status behind; it must not answer for the new one.
+   request=0;if(lease!=null){lease.Dispose();lease=null;}ClearFiles();
    string args="--backend "+backend+" --device-id "+deviceId+" --status-file "+Engine.Q(status)+" --width "+w+" --height "+h+" --refresh "+fps+" --parent "+Process.GetCurrentProcess().Id;
    bool admin=new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
    var info=new ProcessStartInfo(Path.Combine(Paths.Bin,"SideWave-Display.exe"),args){WorkingDirectory=Paths.Bin,WindowStyle=ProcessWindowStyle.Hidden,UseShellExecute=!admin,CreateNoWindow=true};
@@ -428,22 +470,32 @@ class DisplayLease:IDisposable {
   }else Paths.Atomic(status+".mode",id+"|"+w+"|"+h+"|"+fps);
   DateTime end=DateTime.UtcNow.AddSeconds(35);
   while(DateTime.UtcNow<end){
-   if(File.Exists(status)){
-    string[] p=File.ReadAllText(status,Encoding.Unicode).Trim().Split('|');
+   bool running=Alive;string text=ReadStatus();
+   if(text!=null){
+    string[] p=text.Trim().Split('|');
     if(p.Length>=6&&p[0]=="READY"&&p[5]==id.ToString()){
      Display=p[1];Width=int.Parse(p[2]);Height=int.Parse(p[3]);Hz=int.Parse(p[4]);return;
     }
     if(p.Length>=2&&p[0]=="ERROR"&&(id==0||(p.Length>=3&&p[2]==id.ToString())))throw new Exception("虚拟屏："+String.Join(" · ",p.Skip(1))+"。请安装驱动或选择驱动支持的模式。");
-   }Thread.Sleep(100);
-   if(!Alive)throw new IOException("虚拟屏组件已退出。");
+   }
+   // Checked before the read above, so the reason a component left behind is reported first.
+   if(!running)throw new IOException("虚拟屏组件已退出。");
+   Thread.Sleep(100);
   }throw new Exception("等待虚拟屏超时。");
  }
- public void Dispose(){
-  if(lease!=null){try{File.WriteAllText(status+".stop","stop");lease.WaitForExit(5000);}catch{}lease.Dispose();lease=null;}
-  foreach(string path in new[]{status,status+".stop",status+".mode"})try{File.Delete(path);}catch{}
+ // The component replaces this file while we read it: share it for deletion and retry on conflict.
+ string ReadStatus(){
+  try{using(var f=new FileStream(status,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))using(var r=new StreamReader(f,Encoding.Unicode))return r.ReadToEnd();}
+  catch(IOException){return null;}catch(UnauthorizedAccessException){return null;}
  }
+ public void Dispose(){
+  if(lease!=null){try{File.WriteAllText(status+".stop","stop");if(!lease.WaitForExit(5000)){Paths.Log("display","Virtual display component did not stop in time.");lease.Kill();}}catch{}lease.Dispose();lease=null;}
+  ClearFiles();
+ }
+ void ClearFiles(){foreach(string path in new[]{status,status+".stop",status+".mode"})try{File.Delete(path);}catch{}}
 }
 static class VideoSecret {
+ public static readonly int[] FrameRates={60,120,165,240};
  public static string Save(byte[] secret,string role){
   if(secret.Length!=44)throw new IOException("Invalid video secret.");string p=Path.Combine(Paths.Runtime,role+"-video.dpapi");
   File.WriteAllBytes(p,ProtectedData.Protect(secret,null,DataProtectionScope.CurrentUser));return p;
@@ -454,7 +506,7 @@ static class VideoSecret {
   w&=~1;h&=~1;
  }
  public static void ValidateMode(int w,int h,int fps){
-  if(w<640||w>3840||h<480||h>2160||w%2!=0||h%2!=0||!new[]{60,120,165,240}.Contains(fps))throw new IOException("Unsupported display mode.");
+  if(w<640||w>3840||h<480||h>2160||w%2!=0||h%2!=0||!FrameRates.Contains(fps))throw new IOException("Unsupported display mode.");
  }
 }
 }

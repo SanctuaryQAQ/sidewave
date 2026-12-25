@@ -13,9 +13,11 @@ function Reset-Mock {
 # These functions shadow every firewall command used by the installer. They never
 # import NetSecurity or delegate to its cmdlets, so this test cannot change rules.
 function Get-NetFirewallRule {
- [CmdletBinding()]param([string]$PolicyStore,[string]$DisplayName)
+ [CmdletBinding()]param([string]$PolicyStore,[string]$DisplayName,[string]$Group)
  $state=$global:SideWaveNetworkRegressionState
  Assert ($PolicyStore -in @('PersistentStore','ActiveStore')) 'explicit firewall policy store'
+ # Rules of the version released under the previous name; none are installed here.
+ if($Group){Assert ($Group -eq 'PyroScreen' -and -not $DisplayName) 'only the previous name is looked up by group';return}
  if($PolicyStore -eq 'ActiveStore'){$state.ActiveReads++}
  if(-not $state.Rules.ContainsKey($DisplayName)){return}
  $rule=$state.Rules[$DisplayName]
@@ -65,6 +67,13 @@ function Get-NetFirewallAddressFilter {
  [CmdletBinding()]param([Parameter(ValueFromPipeline=$true)]$InputObject)
  process{[pscustomobject]@{RemoteAddress=$InputObject.RemoteAddress}}
 }
+# The installer also removes what the previously named version left behind. Those
+# commands reach the real computer, so they only record what they were asked for.
+function Get-ScheduledTask {[CmdletBinding()]param([string]$TaskName) Assert ($TaskName -like 'PyroScreen-*') 'only earlier tasks are looked up'}
+function Unregister-ScheduledTask {[CmdletBinding()]param([Parameter(ValueFromPipeline=$true)]$InputObject,[switch]$Confirm) process{throw 'No task may be removed here'}}
+function Get-CimInstance {[CmdletBinding()]param([string]$ClassName,[string]$Filter) Assert ($Filter -eq "Name='PyroScreen.exe'") 'only the earlier program is looked up'}
+function Stop-Process {[CmdletBinding()]param([int]$Id,[switch]$Force) throw 'No process may be stopped here'}
+function Remove-Item {[CmdletBinding()]param([string]$LiteralPath,[switch]$Recurse,[switch]$Force) Assert ($LiteralPath -eq (Join-Path $env:ProgramFiles 'PyroScreen')) 'only the earlier program folder is removed'}
 function Assert-Scopes {
  $state=$global:SideWaveNetworkRegressionState
  Assert ($state.Rules.Count -eq 3) 'exactly three rules'
@@ -92,8 +101,8 @@ try{
  New-Item -ItemType Directory -Path $fixture | Out-Null
  [IO.File]::WriteAllText($app,'test fixture; never executed')
  [IO.File]::WriteAllText($receiver,'test fixture; never executed')
- foreach($command in @('Get-NetFirewallRule','New-NetFirewallRule','Remove-NetFirewallRule','Get-NetFirewallApplicationFilter','Get-NetFirewallPortFilter','Get-NetFirewallAddressFilter')){
-  Assert ((Get-Command $command).CommandType -eq 'Function') ('firewall command is mocked: '+$command)
+ foreach($command in @('Get-NetFirewallRule','New-NetFirewallRule','Remove-NetFirewallRule','Get-NetFirewallApplicationFilter','Get-NetFirewallPortFilter','Get-NetFirewallAddressFilter','Get-ScheduledTask','Unregister-ScheduledTask','Get-CimInstance','Stop-Process','Remove-Item')){
+  Assert ((Get-Command $command).CommandType -eq 'Function') ('system command is mocked: '+$command)
  }
  Reset-Mock
  & $installer -AppPath $app | Out-Null
@@ -122,5 +131,5 @@ try{
  $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
  $resolved=[IO.Path]::GetFullPath($fixture)
  if(-not $resolved.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Refusing to remove fixture outside the temporary directory.'}
- if(Test-Path -LiteralPath $resolved){Remove-Item -LiteralPath $resolved -Recurse -Force}
+ if(Test-Path -LiteralPath $resolved){Microsoft.PowerShell.Management\Remove-Item -LiteralPath $resolved -Recurse -Force}
 }

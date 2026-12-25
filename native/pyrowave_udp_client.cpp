@@ -27,6 +27,7 @@
 #include <share.h>
 #include <sys/stat.h>
 #include "pyrowave_live_stats_writer.h"
+#include "json_text.h"
 #include "video_crypto.h"
 #include "remote_cursor.h"
 #include "pyrowave_rio_receiver.h"
@@ -128,7 +129,6 @@ struct ReceiverStats {
 };
 
 std::atomic<bool> running{true};
-std::wstring overlayText = L"FPS --   LAT -- ms";
 POINT lastLocalPointer{};
 bool localPointerInitialized = false;
 bool localPointerVisible = false;
@@ -328,38 +328,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 	return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-LRESULT CALLBACK OverlayProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
-{
-	if (message == WM_NCHITTEST)
-		return HTTRANSPARENT;
-	if (message == WM_ERASEBKGND)
-		return 1;
-	if (message == WM_PAINT)
-	{
-		PAINTSTRUCT paint = {};
-		HDC dc = BeginPaint(hwnd, &paint);
-		RECT rect = {};
-		GetClientRect(hwnd, &rect);
-		HBRUSH background = CreateSolidBrush(RGB(14, 18, 24));
-		FillRect(dc, &rect, background);
-		DeleteObject(background);
-		SetBkMode(dc, TRANSPARENT);
-		SetTextColor(dc, RGB(245, 248, 255));
-		HFONT font = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-			DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-			DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-		HGDIOBJ oldFont = SelectObject(dc, font);
-		rect.left += 7;
-		rect.right -= 5;
-		DrawTextW(dc, overlayText.c_str(), -1, &rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-		SelectObject(dc, oldFont);
-		DeleteObject(font);
-		EndPaint(hwnd, &paint);
-		return 0;
-	}
-	return DefWindowProcW(hwnd, message, wparam, lparam);
-}
-
 void NetworkReceiveLoop(SOCKET socket, HANDLE frameReady, std::mutex &mailboxMutex,
 	std::deque<FrameBuffer> &mailbox, bool &mailboxReady, NetworkStats &networkStats,StageTraceWriter&trace)
 {
@@ -393,6 +361,8 @@ void NetworkReceiveLoop(SOCKET socket, HANDLE frameReady, std::mutex &mailboxMut
 			if (!running.load(std::memory_order_relaxed) || error == WSAETIMEDOUT || error == WSAEWOULDBLOCK)
 				continue;
 			networkStats.socketErrors.fetch_add(1,std::memory_order_relaxed);
+			// A single bad datagram is skipped at once; a lasting fault must not spin this thread.
+			if(error!=WSAEMSGSIZE&&error!=WSAECONNRESET)Sleep(2);
 			continue;
 		}
   networkStats.wireDatagrams.fetch_add(1,std::memory_order_relaxed);networkStats.wireBytes.fetch_add(uint64_t(received),std::memory_order_relaxed);
@@ -661,6 +631,29 @@ int wmain(int argc, wchar_t **argv)
 	SOCKET socket = receiveRio?WSASocketW(AF_INET,SOCK_DGRAM,IPPROTO_UDP,nullptr,0,WSA_FLAG_REGISTERED_IO) : ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (socket == INVALID_SOCKET)
 		return 2;
+	HWND window = nullptr;
+	HANDLE frameReady = nullptr;
+	pyrowave_device device = nullptr;
+	pyrowave_decoder decoder = nullptr;
+	std::unique_ptr<PyrowaveGpuPresent> gpuPresent;
+	// Partial frames decode with one cached decoder/plane set per region size
+	// and are composed onto the renderer canvas. The canvas starts from the
+	// last fully decoded frame, which the full-size shared planes still hold.
+	struct PartialSlot{int w=0,h=0;uint64_t used=0;pyrowave_decoder decoder=nullptr;std::unique_ptr<PyrowaveGpuPresent> planes;};
+	std::deque<PartialSlot> partialSlots;uint64_t partialUseClock=0;
+	// Every exit below releases whatever exists by then, in dependency order.
+	auto finish=[&](int code){
+		if(frameReady)CloseHandle(frameReady);
+		for(auto&slot:partialSlots)if(slot.decoder)pyrowave_decoder_destroy(slot.decoder);
+		partialSlots.clear();
+		if(decoder)pyrowave_decoder_destroy(decoder);
+		gpuPresent.reset();
+		if(device)pyrowave_device_destroy(device);
+		if(window)DestroyWindow(window);
+		CloseNetworkSocket(socket);
+		WSACleanup();
+		return code;
+	};
 	if(receiveCoalesced){coalescedReader.reset(new CoalescedDatagramReader());if(!coalescedReader->Init(socket)){fprintf(stderr,"UDP receive coalescing unavailable: %d; using ordinary receive\n",WSAGetLastError());coalescedReader.reset();}}
 	int receiveBuffer = 4 * 1024 * 1024;
 	setsockopt(socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receiveBuffer), sizeof(receiveBuffer));
@@ -673,9 +666,7 @@ int wmain(int argc, wchar_t **argv)
 	if (bind(socket, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == SOCKET_ERROR)
 	{
 		fprintf(stderr, "UDP bind failed %d\n", WSAGetLastError());
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 3;
+		return finish(3);
 	}
 
 	WNDCLASSW windowClass = {};
@@ -688,38 +679,17 @@ int wmain(int argc, wchar_t **argv)
 	const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
 	DEVMODEW screenMode{}; screenMode.dmSize = sizeof(screenMode);
 	EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &screenMode);
-	HWND window = CreateWindowExW(WS_EX_TOPMOST, windowClass.lpszClassName,
+	window = CreateWindowExW(WS_EX_TOPMOST, windowClass.lpszClassName,
 		L"SideWave display", WS_POPUP, 0, 0, screenWidth, screenHeight,
 		nullptr, nullptr, windowClass.hInstance, nullptr);
 	if (!window)
-	{
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 4;
-	}
+		return finish(4);
 	ShowWindow(window, SW_SHOW);
 	TakeForeground(window);
 	HWND seenForeground = GetForegroundWindow();
 	UpdateLocalPointer(window);
 
-	WNDCLASSW overlayClass = {};
-	overlayClass.lpfnWndProc = OverlayProc;
-	overlayClass.hInstance = windowClass.hInstance;
-	overlayClass.lpszClassName = L"PyrowaveStatsOverlay";
-	RegisterClassW(&overlayClass);
-	HWND overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
-		WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, overlayClass.lpszClassName,
-		L"SideWave live stats", WS_POPUP, 6, std::max(6, screenHeight - 36), 178, 30,
-		window, nullptr, windowClass.hInstance, nullptr);
-	if (!overlay)
-	{
-		DestroyWindow(window);
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 4;
-	}
 	// The HUD is blended into the video swap chain, allowing independent flip.
-
 	Nv12Renderer renderer;
 	try
 	{
@@ -727,18 +697,12 @@ int wmain(int argc, wchar_t **argv)
 	}
 	catch (HRESULT hr)
 	{
-		fprintf(stderr, "renderer init failed 0x%08lx\n", (unsigned long)hr);
-		DestroyWindow(overlay);
-		DestroyWindow(window);
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 5;
+		fprintf(stderr, "renderer init failed at %s: 0x%08lx\n", renderer.stage, (unsigned long)hr);
+		return finish(5);
 	}
 	// Same letterboxed placement as the renderer, in physical screen pixels.
 	cursorScale=std::min(float(screenWidth)/Width,float(screenHeight)/Height);
 	cursorVideoX=(screenWidth-Width*cursorScale)/2;cursorVideoY=(screenHeight-Height*cursorScale)/2;cursorWindow=window;
-	pyrowave_device device = nullptr;
-	std::unique_ptr<PyrowaveGpuPresent> gpuPresent;
 	pyrowave_luid luid{};std::memcpy(luid.luid,&renderer.adapterLuid,sizeof(renderer.adapterLuid));
 	pyrowave_result gpuResult=PYROWAVE_ERROR_GENERIC;
 	if(!forceCpu){
@@ -758,37 +722,26 @@ int wmain(int argc, wchar_t **argv)
 	if (!device && pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, nullptr, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &device) != PYROWAVE_SUCCESS)
 	{
 		fprintf(stderr, "Vulkan device unavailable\n");
-		DestroyWindow(overlay);
-		DestroyWindow(window);
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 6;
+		return finish(6);
 	}
 	pyrowave_decoder_create_info decoderInfo = {};
 	decoderInfo.device = device;
 	decoderInfo.width = Width;
 	decoderInfo.height = Height;
-	if(chroma444&&!gpuPresent){fprintf(stderr,"444 presentation requires shared GPU planes\n");pyrowave_device_destroy(device);return 7;}
+	if(chroma444&&!gpuPresent){fprintf(stderr,"444 presentation requires shared GPU planes\n");return finish(7);}
 	decoderInfo.chroma = chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
 	decoderInfo.fragment_path = pyrowave_decoder_device_prefers_fragment_path(device);
 	if(gpuPresent)decoderInfo.fragment_path=fragmentDecode;
 	fprintf(stderr,"decode path: %s; renderer vendor: %04x; physical screen: %dx%d/%lu\n",gpuPresent?"shared_gpu_planes":"cpu_readback",renderer.adapterVendor,screenWidth,screenHeight,(unsigned long)screenMode.dmDisplayFrequency);
-	pyrowave_decoder decoder = nullptr;
 	if (pyrowave_decoder_create(&decoderInfo, &decoder) != PYROWAVE_SUCCESS)
 	{
 		fprintf(stderr, "decoder init failed\n");
-		pyrowave_device_destroy(device);
-		DestroyWindow(overlay);
-		DestroyWindow(window);
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 7;
+		return finish(7);
 	}
 
-	std::vector<uint8_t> y(size_t(Width) * Height);
-	std::vector<uint8_t> u(size_t(Width) * Height / 4);
-	std::vector<uint8_t> v(size_t(Width) * Height / 4);
-	std::vector<uint8_t> nv12(size_t(Width) * Height * 3 / 2);
+	// Only the CPU fallback reads decoded planes back.
+	const size_t cpuPixels = gpuPresent ? 0 : size_t(Width) * Height;
+	std::vector<uint8_t> y(cpuPixels), u(cpuPixels / 4), v(cpuPixels / 4), nv12(cpuPixels * 3 / 2);
 	pyrowave_cpu_buffer output = {};
 	output.data[0] = y.data();
 	output.data[1] = u.data();
@@ -802,17 +755,9 @@ int wmain(int argc, wchar_t **argv)
 	output.height = Height;
 	output.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
 
-	HANDLE frameReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	frameReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (!frameReady)
-	{
-		pyrowave_decoder_destroy(decoder);
-		pyrowave_device_destroy(device);
-		DestroyWindow(overlay);
-		DestroyWindow(window);
-		CloseNetworkSocket(socket);
-		WSACleanup();
-		return 8;
-	}
+		return finish(8);
 	NetworkStats networkStats;
 	ReceiverStats stats;
 	std::deque<FrameBuffer> mailbox;
@@ -820,23 +765,17 @@ int wmain(int argc, wchar_t **argv)
 	FrameBuffer currentFrame;
 	std::mutex mailboxMutex;
 	bool mailboxReady = false;
-	// Partial frames decode with one cached decoder/plane set per region size
-	// and are composed onto the renderer canvas. The canvas starts from the
-	// last fully decoded frame, which the full-size shared planes still hold.
-	struct PartialSlot{int w=0,h=0;uint64_t used=0;pyrowave_decoder decoder=nullptr;std::unique_ptr<PyrowaveGpuPresent> planes;};
-	std::deque<PartialSlot> partialSlots;uint64_t partialUseClock=0;
 	bool haveFullPlanes=false,canvasBase=false;
 	uint64_t partialDecoded=0,partialSkipped=0,partialInvalid=0;
 	auto start = Clock::now();
 	auto liveReport = start;
 	auto lastReport = start;
 	auto lastOverlay = start;
-	auto lastValidLatency = Clock::time_point{};auto lastDisplayLatency = Clock::time_point{};
+	auto lastDisplayLatency = Clock::time_point{};
 	uint64_t livePresented = 0;
 	auto lastSubmittedAt = Clock::time_point{};
 	std::vector<double> intervalPresentGaps;
 	intervalPresentGaps.reserve(256);
-	double liveFps = 0.0;
 	double instantaneousFps = 0.0;
 	double displayedFps = 0.0;
 	uint64_t liveDisplayed = 0;
@@ -858,15 +797,12 @@ int wmain(int argc, wchar_t **argv)
 	double liveLatencyMs = 0.0;
 	double liveNetworkFps = 0.0;
 	double liveMbps = 0.0;
-	std::wstring statsPath;
-	std::wstring calibrationPath;
 	const std::wstring snapshotRequest=runtimeRoot+L"\\snapshot.request";
 	const std::wstring snapshotPath=runtimeRoot+L"\\receiver-frame.bmp";
+	bool snapshotWanted = false;
 	uint64_t calibrationUtcMs = 0;
-	std::string calibrationMethod="tls_ntp";
- statsPath=runtimeRoot+L"\\receiver-stats.json";
- calibrationPath=runtimeRoot+L"\\clock-calibration.txt";
-	PyrowaveLiveStatsWriter liveStatsWriter(statsPath);
+	const std::wstring calibrationPath=runtimeRoot+L"\\clock-calibration.txt";
+	PyrowaveLiveStatsWriter liveStatsWriter(runtimeRoot+L"\\receiver-stats.json");
  DisplayTimingMap displayTiming(runtimeRoot);DisplayTimingMap::Feedback etwFeedback{};
  StageTraceWriter stageTrace(traceStages?runtimeRoot+L"\\receiver-stages.jsonl":L"");
  StageGpuProbe gpuProbe(renderer.Device(),renderer.Context(),stageTrace);
@@ -934,9 +870,9 @@ int wmain(int argc, wchar_t **argv)
 		std::vector<double> displayLatency(stats.displayLatency.begin(),stats.displayLatency.end());std::sort(displayLatency.begin(),displayLatency.end());
 		const double displayP50=etwFeedback.valid?etwFeedback.p50:(displayLatency.empty()?0.0:displayLatency[(displayLatency.size()-1)*50/100]);
 		const double displayP95=etwFeedback.valid?etwFeedback.p95:(displayLatency.empty()?0.0:displayLatency[(displayLatency.size()-1)*95/100]);
-		char json[8192];
-		int length = snprintf(json, sizeof(json),
-			"{\"width\":%d,\"height\":%d,\"elapsed_s\":%.3f,\"datagrams\":%llu,\"bytes\":%llu,\"complete_frames\":%llu,\"presented_frames\":%llu,\"incomplete_packets\":%llu,\"freshness_dropped_frames\":%llu,\"receive_fps\":%.3f,\"present_fps\":%.3f,\"network_complete_fps_1s\":%.3f,\"present_fps_1s\":%.3f,\"receive_mbps\":%.3f,\"decode_mean_ms\":%.3f,\"decode_plus_present_mean_ms\":%.3f,\"full_chain_timestamp_frames\":%llu,\"full_chain_latency_mean_ms\":%.3f,\"full_chain_latency_recent_p50_ms\":%.3f,\"full_chain_latency_recent_p95_ms\":%.3f,\"clock_error_bound_ms\":%lld,\"clock_offset_ms\":%lld,\"clock_calibration_age_ms\":%llu,\"display_width\":%d,\"display_height\":%d,\"display_refresh_hz\":%lu,\"latency_endpoint\":\"%s\"}\n",
+		JsonText<8192> json;
+		json.Add(
+			"\"width\":%d,\"height\":%d,\"elapsed_s\":%.3f,\"datagrams\":%llu,\"bytes\":%llu,\"complete_frames\":%llu,\"presented_frames\":%llu,\"incomplete_packets\":%llu,\"freshness_dropped_frames\":%llu,\"receive_fps\":%.3f,\"present_fps\":%.3f,\"network_complete_fps_1s\":%.3f,\"present_fps_1s\":%.3f,\"receive_mbps\":%.3f,\"decode_mean_ms\":%.3f,\"decode_plus_present_mean_ms\":%.3f,\"full_chain_timestamp_frames\":%llu,\"full_chain_latency_mean_ms\":%.3f,\"full_chain_latency_recent_p50_ms\":%.3f,\"full_chain_latency_recent_p95_ms\":%.3f,\"clock_error_bound_ms\":%lld,\"clock_offset_ms\":%lld,\"clock_calibration_age_ms\":%llu,\"display_width\":%d,\"display_height\":%d,\"display_refresh_hz\":%lu,\"latency_endpoint\":\"%s\"",
 			Width, Height, elapsed,
 			(unsigned long long)networkStats.datagrams.load(std::memory_order_relaxed),
 			(unsigned long long)networkStats.bytes.load(std::memory_order_relaxed),
@@ -954,70 +890,50 @@ int wmain(int argc, wchar_t **argv)
 			p50, p95, (long long)clockErrorMs, (long long)hostOffsetMs,
 			(unsigned long long)(calibrationUtcMs ? UtcMs() - calibrationUtcMs : 0),
 			screenWidth, screenHeight, (unsigned long)screenMode.dmDisplayFrequency, snapshotCaptureTimestamps?"capture_snapshot_to_present_return":"source_desktop_update_to_present_return");
-		if (length <= 0 || length >= int(sizeof(json)) || statsPath.empty())
-			return;
-		length -= 2; // Replace the closing brace/newline with path diagnostics.
-		length += snprintf(json + length, sizeof(json) - length,
-			",\"gpu_direct_present\":%s,\"renderer_vendor\":%u,\"physical_mode_width\":%lu,\"physical_mode_height\":%lu,\"pid\":%lu,\"sampled_utc_ms\":%llu,\"display_feedback_available\":%s,\"display_feedback_samples\":%llu,\"display_observed_fps_1s\":%.3f,\"source_to_display_p50_ms\":%.3f,\"source_to_display_p95_ms\":%.3f,\"chroma\":\"%s\"}\n",
+		json.Add("\"gpu_direct_present\":%s,\"renderer_vendor\":%u,\"physical_mode_width\":%lu,\"physical_mode_height\":%lu,\"pid\":%lu,\"sampled_utc_ms\":%llu,\"display_feedback_available\":%s,\"display_feedback_samples\":%llu,\"display_observed_fps_1s\":%.3f,\"source_to_display_p50_ms\":%.3f,\"source_to_display_p95_ms\":%.3f,\"chroma\":\"%s\"",
 			gpuPresent?"true":"false", renderer.adapterVendor,
 			(unsigned long)screenMode.dmPelsWidth,(unsigned long)screenMode.dmPelsHeight,GetCurrentProcessId(),
 			(unsigned long long)UtcMs(),haveDisplayFeedback?"true":"false",(unsigned long long)(etwFeedback.valid?etwFeedback.count:stats.displaySamples),displayedFps,displayP50,displayP95,chroma444?"444":"420");
-		if(length>1&&length<int(sizeof(json))){
-			length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"fec_recovered_fragments\":%llu,\"waitable_present\":%s,\"presentation_color_space\":\"sRGB_full\",\"ycbcr_matrix\":\"BT709\",\"ycbcr_range\":\"full\",\"color_adjustments\":\"none\",\"clock_calibration_method\":\"%s\",\"process_priority_class\":%lu}\n",(unsigned long long)networkStats.fecRecovered.load(std::memory_order_relaxed),waitablePresent?"true":"false",calibrationMethod.c_str(),(unsigned long)GetPriorityClass(GetCurrentProcess()));
+		{
+			json.Add("\"fec_recovered_fragments\":%llu,\"waitable_present\":%s,\"presentation_color_space\":\"sRGB_full\",\"ycbcr_matrix\":\"BT709\",\"ycbcr_range\":\"full\",\"color_adjustments\":\"none\",\"clock_calibration_method\":\"%s\",\"process_priority_class\":%lu",(unsigned long long)networkStats.fecRecovered.load(std::memory_order_relaxed),waitablePresent?"true":"false","tls_ntp",(unsigned long)GetPriorityClass(GetCurrentProcess()));
 		}
-		if(length>1&&length<int(sizeof(json))){
+		{
 			std::sort(intervalPresentGaps.begin(),intervalPresentGaps.end());
 			const double gapP95=intervalPresentGaps.empty()?0.0:intervalPresentGaps[(intervalPresentGaps.size()-1)*95/100];
 			const double gapMax=intervalPresentGaps.empty()?0.0:intervalPresentGaps.back();
-			length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"present_gap_p95_ms_1s\":%.3f,\"present_gap_max_ms_1s\":%.3f,\"local_cursor_visible\":%s,\"local_cursor_movement_seen\":%s,\"local_cursor_idle_ms\":%llu,\"local_cursor_hide_after_ms\":%llu}\n",gapP95,gapMax,localPointerVisible?"true":"false",localPointerLastMove?"true":"false",(unsigned long long)(localPointerLastMove?GetTickCount64()-localPointerLastMove:0),(unsigned long long)LocalPointerIdleMs);
+			json.Add("\"present_gap_p95_ms_1s\":%.3f,\"present_gap_max_ms_1s\":%.3f,\"local_cursor_visible\":%s,\"local_cursor_movement_seen\":%s,\"local_cursor_idle_ms\":%llu,\"local_cursor_hide_after_ms\":%llu",gapP95,gapMax,localPointerVisible?"true":"false",localPointerLastMove?"true":"false",(unsigned long long)(localPointerLastMove?GetTickCount64()-localPointerLastMove:0),(unsigned long long)LocalPointerIdleMs);
 			intervalPresentGaps.clear();
 		}
-		if(length>1&&length<int(sizeof(json))){
+		{
 			std::sort(intervalCadenceErrors.begin(),intervalCadenceErrors.end());std::sort(pacer.holds.begin(),pacer.holds.end());
 			const double errorP95=intervalCadenceErrors.empty()?0.0:intervalCadenceErrors[(intervalCadenceErrors.size()-1)*95/100];
 			const double errorMax=intervalCadenceErrors.empty()?0.0:intervalCadenceErrors.back();
 			const double holdP95=pacer.holds.empty()?0.0:pacer.holds[(pacer.holds.size()-1)*95/100];
-			length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"paced_present\":%s,\"paced_delay_ms\":%.3f,\"paced_frames_total\":%llu,\"paced_late_frames_total\":%llu,\"paced_unpaced_frames_total\":%llu,\"paced_hold_p95_ms_1s\":%.3f,\"display_refresh_gaps_total\":[%llu,%llu,%llu,%llu,%llu],\"display_cadence_error_p95_ms_1s\":%.3f,\"display_cadence_error_max_ms_1s\":%.3f,\"display_cadence_judder_total\":%llu,\"display_present_skips_total\":%llu}\n",
+			json.Add("\"paced_present\":%s,\"paced_delay_ms\":%.3f,\"paced_frames_total\":%llu,\"paced_late_frames_total\":%llu,\"paced_unpaced_frames_total\":%llu,\"paced_hold_p95_ms_1s\":%.3f,\"display_refresh_gaps_total\":[%llu,%llu,%llu,%llu,%llu],\"display_cadence_error_p95_ms_1s\":%.3f,\"display_cadence_error_max_ms_1s\":%.3f,\"display_cadence_judder_total\":%llu,\"display_present_skips_total\":%llu",
 				pacedPresent?"true":"false",pacer.DelayMs(),(unsigned long long)pacer.paced,(unsigned long long)pacer.late,(unsigned long long)pacer.unpaced,holdP95,
 				(unsigned long long)vsyncGaps[0],(unsigned long long)vsyncGaps[1],(unsigned long long)vsyncGaps[2],(unsigned long long)vsyncGaps[3],(unsigned long long)vsyncGaps[4],
 				errorP95,errorMax,(unsigned long long)cadenceJudder,(unsigned long long)presentSkips);
 			intervalCadenceErrors.clear();pacer.holds.clear();
-			if(length>1&&length<int(sizeof(json))){length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"queue_drain_active\":%s,\"queue_drains_total\":%llu,\"queue_holds_total\":%llu,\"queue_hold_timeouts_total\":%llu,\"present_call_mean_ms_1s\":%.3f,\"arrival_to_display_mean_ms_1s\":%.3f,\"arrival_interval_ms\":%.3f}\n",
+			{json.Add("\"queue_drain_active\":%s,\"queue_drains_total\":%llu,\"queue_holds_total\":%llu,\"queue_hold_timeouts_total\":%llu,\"present_call_mean_ms_1s\":%.3f,\"arrival_to_display_mean_ms_1s\":%.3f,\"arrival_interval_ms\":%.3f",
 				drainQueue?"true":"false",(unsigned long long)queueDrain.drained,(unsigned long long)queueLimit.held,(unsigned long long)queueLimit.timeouts,presentCalls?presentCallMs/double(presentCalls):0.0,arrivalToDisplayCount?arrivalToDisplayMs/double(arrivalToDisplayCount):-1.0,arrivalMs);}
 			presentCallMs=arrivalToDisplayMs=0.0;presentCalls=arrivalToDisplayCount=0;
 		}
-		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;
 		const auto latencyAge=etwFeedback.valid?uint64_t(etwFeedback.delayMs):(lastDisplayLatency==Clock::time_point{}?uint64_t(60000):uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-lastDisplayLatency).count()));
-		length+=snprintf(json+length,sizeof(json)-length,",\"last_latency_sample_age_ms\":%llu,\"display_latency_window_samples\":%llu,\"encrypted_video\":%s,\"receive_transport\":\"%s\",\"rio_receive_batches\":%llu,\"rio_receive_waits\":%llu,\"receive_coalescing_requested\":%s,\"receive_coalescing_enabled\":%s,\"receive_messages\":%llu,\"coalesced_messages\":%llu,\"coalesced_datagrams\":%llu,\"max_receive_batch\":%llu}\n",(unsigned long long)latencyAge,(unsigned long long)(etwFeedback.valid?etwFeedback.window:stats.displayLatency.size()),encryptedVideo?"true":"false",receiveRio?"rio":coalescedReader?"coalesced":"recvfrom",(unsigned long long)(rioReader?rioReader->Batches():0),(unsigned long long)(rioReader?rioReader->Waits():0),receiveCoalesced?"true":"false",coalescedReader?"true":"false",(unsigned long long)(coalescedReader?coalescedReader->Messages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedMessages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedDatagrams():0),(unsigned long long)(coalescedReader?coalescedReader->MaximumBatch():0));
-		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"stage_trace_enabled\":%s,\"stage_trace_dropped\":%llu,\"stage_trace_error\":%lu,\"present_sync_interval\":0,\"present_flags\":%u,\"tearing_requested\":%s,\"swap_buffers\":%u,\"maximum_frame_latency\":1}\n",stageTrace.Enabled()?"true":"false",stageTrace.Dropped(),stageTrace.Error(),renderer.PresentFlags(),allowTearing?"true":"false",renderer.swapBuffers);
-		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;
-		length+=snprintf(json+length,sizeof(json)-length,",\"capture_timestamp_kind\":\"%s\",\"hud_latency_available\":%s,\"hud_latency_ms\":%.3f,\"hud_latency_endpoint\":\"%s\"}\n",snapshotCaptureTimestamps?"snapshot":"desktop_update",haveClockCalibration&&haveDisplayFeedback&&latencyAge<5000?"true":"false",liveLatencyMs,"system_display");
-		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;
-		length+=snprintf(json+length,sizeof(json)-length,",\"partial_frames_decoded\":%llu,\"partial_frames_skipped\":%llu,\"partial_frames_invalid\":%llu,\"partial_decoders\":%llu,\"canvas_present\":%s}\n",(unsigned long long)partialDecoded,(unsigned long long)partialSkipped,(unsigned long long)partialInvalid,(unsigned long long)partialSlots.size(),canvasBase?"true":"false");
-		if(length<=0||length>=int(sizeof(json)))return;
-		length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"display_feedback_kind\":\"%s\",\"display_latency_endpoint\":\"source_desktop_update_to_system_display\",\"display_feedback_delay_ms\":%.3f,\"etw_unmatched_presents\":%llu,\"etw_dropped_presents\":%llu,\"etw_repeated_sources_ignored\":%llu}\n",etwFeedback.valid?"etw":haveDisplayFeedback?"dxgi":"unavailable",etwFeedback.delayMs,(unsigned long long)etwFeedback.unmatched,(unsigned long long)etwFeedback.dropped,(unsigned long long)etwFeedback.repeats);
-        if(length<=0||length>=int(sizeof(json)))return;
-        length-=2;
-        length+=snprintf(json+length,sizeof(json)-length,",\"network_started_frames\":%llu,\"network_incomplete_frames\":%llu,\"decoder_selected_frames\":%llu,\"decoder_invalid_frames\":%llu,\"decoder_not_ready_frames\":%llu,\"decoder_failed_frames\":%llu}\n",(unsigned long long)networkStats.startedFrames.load(std::memory_order_relaxed),(unsigned long long)networkStats.incompleteFrames.load(std::memory_order_relaxed),(unsigned long long)stats.selectedFrames,(unsigned long long)stats.invalidFrames,(unsigned long long)stats.notReadyFrames,(unsigned long long)stats.decodeFailedFrames);
-        if(length<=0||length>=int(sizeof(json)))return;
-        length-=2;
-        length+=snprintf(json+length,sizeof(json)-length,",\"receive_socket_errors\":%llu,\"transport_rejected_datagrams\":%llu,\"late_data_for_abandoned_frames\":%llu,\"late_parity_for_abandoned_frames\":%llu}\n",(unsigned long long)networkStats.socketErrors.load(std::memory_order_relaxed),(unsigned long long)networkStats.cryptoRejected.load(std::memory_order_relaxed),(unsigned long long)networkStats.lateAbandonedData.load(std::memory_order_relaxed),(unsigned long long)networkStats.lateAbandonedParity.load(std::memory_order_relaxed));
-        if(length<=0||length>=int(sizeof(json)))return;
-        length-=2;length+=snprintf(json+length,sizeof(json)-length,",\"received_wire_datagrams_total\":%llu,\"received_wire_bytes_total\":%llu,\"untrusted_peer_datagrams\":%llu,\"last_untrusted_peer_ipv4_u32\":%u,\"trusted_peer_ipv4_u32\":%u,\"receive_cpu_requested\":%d,\"receive_cpu_applied\":%d}\n",(unsigned long long)networkStats.wireDatagrams.load(),(unsigned long long)networkStats.wireBytes.load(),(unsigned long long)networkStats.peerRejected.load(),networkStats.lastRejectedPeer.load(),ntohl(trustedPeer),receiveCpu,appliedReceiveCpu.load());
-        if(length<=0||length>=int(sizeof(json)))return;
+		json.Add("\"last_latency_sample_age_ms\":%llu,\"display_latency_window_samples\":%llu,\"encrypted_video\":%s,\"receive_transport\":\"%s\",\"rio_receive_batches\":%llu,\"rio_receive_waits\":%llu,\"receive_coalescing_requested\":%s,\"receive_coalescing_enabled\":%s,\"receive_messages\":%llu,\"coalesced_messages\":%llu,\"coalesced_datagrams\":%llu,\"max_receive_batch\":%llu",(unsigned long long)latencyAge,(unsigned long long)(etwFeedback.valid?etwFeedback.window:stats.displayLatency.size()),encryptedVideo?"true":"false",receiveRio?"rio":coalescedReader?"coalesced":"recvfrom",(unsigned long long)(rioReader?rioReader->Batches():0),(unsigned long long)(rioReader?rioReader->Waits():0),receiveCoalesced?"true":"false",coalescedReader?"true":"false",(unsigned long long)(coalescedReader?coalescedReader->Messages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedMessages():0),(unsigned long long)(coalescedReader?coalescedReader->MergedDatagrams():0),(unsigned long long)(coalescedReader?coalescedReader->MaximumBatch():0));
+		json.Add("\"stage_trace_enabled\":%s,\"stage_trace_dropped\":%llu,\"stage_trace_error\":%lu,\"present_sync_interval\":0,\"present_flags\":%u,\"tearing_requested\":%s,\"swap_buffers\":%u,\"maximum_frame_latency\":1",stageTrace.Enabled()?"true":"false",stageTrace.Dropped(),stageTrace.Error(),renderer.PresentFlags(),allowTearing?"true":"false",renderer.swapBuffers);
+		json.Add("\"capture_timestamp_kind\":\"%s\",\"hud_latency_available\":%s,\"hud_latency_ms\":%.3f,\"hud_latency_endpoint\":\"%s\"",snapshotCaptureTimestamps?"snapshot":"desktop_update",haveClockCalibration&&haveDisplayFeedback&&latencyAge<5000?"true":"false",liveLatencyMs,"system_display");
+		json.Add("\"partial_frames_decoded\":%llu,\"partial_frames_skipped\":%llu,\"partial_frames_invalid\":%llu,\"partial_decoders\":%llu,\"canvas_present\":%s",(unsigned long long)partialDecoded,(unsigned long long)partialSkipped,(unsigned long long)partialInvalid,(unsigned long long)partialSlots.size(),canvasBase?"true":"false");
+		json.Add("\"display_feedback_kind\":\"%s\",\"display_latency_endpoint\":\"source_desktop_update_to_system_display\",\"display_feedback_delay_ms\":%.3f,\"etw_unmatched_presents\":%llu,\"etw_dropped_presents\":%llu,\"etw_repeated_sources_ignored\":%llu",etwFeedback.valid?"etw":haveDisplayFeedback?"dxgi":"unavailable",etwFeedback.delayMs,(unsigned long long)etwFeedback.unmatched,(unsigned long long)etwFeedback.dropped,(unsigned long long)etwFeedback.repeats);
+        json.Add("\"network_started_frames\":%llu,\"network_incomplete_frames\":%llu,\"decoder_selected_frames\":%llu,\"decoder_invalid_frames\":%llu,\"decoder_not_ready_frames\":%llu,\"decoder_failed_frames\":%llu",(unsigned long long)networkStats.startedFrames.load(std::memory_order_relaxed),(unsigned long long)networkStats.incompleteFrames.load(std::memory_order_relaxed),(unsigned long long)stats.selectedFrames,(unsigned long long)stats.invalidFrames,(unsigned long long)stats.notReadyFrames,(unsigned long long)stats.decodeFailedFrames);
+        json.Add("\"receive_socket_errors\":%llu,\"transport_rejected_datagrams\":%llu,\"late_data_for_abandoned_frames\":%llu,\"late_parity_for_abandoned_frames\":%llu",(unsigned long long)networkStats.socketErrors.load(std::memory_order_relaxed),(unsigned long long)networkStats.cryptoRejected.load(std::memory_order_relaxed),(unsigned long long)networkStats.lateAbandonedData.load(std::memory_order_relaxed),(unsigned long long)networkStats.lateAbandonedParity.load(std::memory_order_relaxed));
+        json.Add("\"received_wire_datagrams_total\":%llu,\"received_wire_bytes_total\":%llu,\"untrusted_peer_datagrams\":%llu,\"last_untrusted_peer_ipv4_u32\":%u,\"trusted_peer_ipv4_u32\":%u,\"receive_cpu_requested\":%d,\"receive_cpu_applied\":%d",(unsigned long long)networkStats.wireDatagrams.load(),(unsigned long long)networkStats.wireBytes.load(),(unsigned long long)networkStats.peerRejected.load(),networkStats.lastRejectedPeer.load(),ntohl(trustedPeer),receiveCpu,appliedReceiveCpu.load());
         {
          std::vector<double> cursorLatency;{std::lock_guard<std::mutex> lock(remoteCursor.latencyMutex);cursorLatency.swap(remoteCursor.latencyMs);}
          std::sort(cursorLatency.begin(),cursorLatency.end());
          auto at=[&](double q){return cursorLatency.empty()?-1.0:cursorLatency[std::min(cursorLatency.size()-1,size_t(q*(cursorLatency.size()-1)+0.5))];};
-         length-=2;
-         length+=snprintf(json+length,sizeof(json)-length,",\"client_cursor\":%s,\"cursor_positions_received_total\":%llu,\"cursor_shapes_applied_total\":%llu,\"cursor_latency_samples\":%llu,\"cursor_latency_p50_ms\":%.3f,\"cursor_latency_p95_ms\":%.3f,\"cursor_latency_endpoint\":\"host_cursor_sample_to_receiver_setcursorpos\"}\n",clientCursor?"true":"false",(unsigned long long)remoteCursor.positions.load(),(unsigned long long)remoteCursor.shapes.load(),(unsigned long long)cursorLatency.size(),at(0.5),at(0.95));
+         json.Add("\"client_cursor\":%s,\"cursor_positions_received_total\":%llu,\"cursor_shapes_applied_total\":%llu,\"cursor_latency_samples\":%llu,\"cursor_latency_p50_ms\":%.3f,\"cursor_latency_p95_ms\":%.3f,\"cursor_latency_endpoint\":\"host_cursor_sample_to_receiver_setcursorpos\"",clientCursor?"true":"false",(unsigned long long)remoteCursor.positions.load(),(unsigned long long)remoteCursor.shapes.load(),(unsigned long long)cursorLatency.size(),at(0.5),at(0.95));
         }
-        if(length<=0||length>=int(sizeof(json)))return;
-        liveStatsWriter.Publish(json,size_t(length));
+        const char*text=json.Finish();liveStatsWriter.Publish(text,json.FinishedLength());
 	};
 
 	auto updateLiveUi = [&]() {
@@ -1083,10 +999,8 @@ int wmain(int argc, wchar_t **argv)
 			static uint64_t previousWire = 0;
 			liveMbps = double(wire - previousWire) * 8.0 / reportSeconds / 1000000.0;
 			previousWire = wire;
-			const double measuredFps = double(livePresented) / reportSeconds;
-			instantaneousFps = measuredFps;
+			instantaneousFps = double(livePresented) / reportSeconds;
 			displayedFps=etwFeedback.valid?etwFeedback.fps:double(liveDisplayed)/reportSeconds;liveDisplayed=0;
-			liveFps = livePresented ? (liveFps == 0.0 ? measuredFps : 0.30 * measuredFps + 0.70 * liveFps) : 0.0;
 			livePresented = 0;
 			liveReport = now;
 		}
@@ -1094,32 +1008,18 @@ int wmain(int argc, wchar_t **argv)
 		{
 			if(etwFeedback.valid&&haveClockCalibration){haveDisplayFeedback=true;displayedFps=etwFeedback.fps;}
             else haveDisplayFeedback=!renderer.PresentFlags()&&!stats.displayLatency.empty()&&lastDisplayLatency!=Clock::time_point{}&&now-lastDisplayLatency<std::chrono::seconds(1);
-            const double overlayFps=haveDisplayFeedback?displayedFps:instantaneousFps;
-			const auto& latencySamples=stats.displayLatency;
-            wchar_t bandwidth[32];
-            swprintf(bandwidth,32,liveMbps<100.0?L"   BW %.1f Mbps":L"   BW %.0f Mbps",liveMbps);
-            if(etwFeedback.valid&&haveClockCalibration){
-                liveLatencyMs=etwFeedback.mean;
-                overlayText=L"FPS "+std::to_wstring(int(overlayFps+0.5))+L"   LAT "+std::to_wstring(int(liveLatencyMs+0.5))+L" ms";
-            }
-            else if (haveClockCalibration && haveDisplayFeedback && !latencySamples.empty())
-			{
-				const size_t sampleCount = std::min<size_t>(12, latencySamples.size());
-				if (sampleCount)
-				{
-					double total = 0.0;
-					for (size_t i = latencySamples.size() - sampleCount; i < latencySamples.size(); ++i)
-						total += latencySamples[i];
-					liveLatencyMs = total / sampleCount;
-				}
-				overlayText = L"FPS " + std::to_wstring(int(overlayFps + 0.5)) + L"   LAT " +
-					std::to_wstring(int(liveLatencyMs + 0.5)) + L" ms";
+			if(etwFeedback.valid&&haveClockCalibration)liveLatencyMs=etwFeedback.mean;
+			else if(haveClockCalibration&&haveDisplayFeedback&&!stats.displayLatency.empty()){
+				const auto& samples=stats.displayLatency;const size_t count=std::min<size_t>(12,samples.size());
+				double total=0.0;for(size_t i=samples.size()-count;i<samples.size();++i)total+=samples[i];
+				liveLatencyMs=total/count;
 			}
-			else
-				overlayText = L"FPS " + std::to_wstring(int(overlayFps + 0.5)) + L"   LAT -- ms";
-			overlayText += bandwidth;
-
-			renderer.UpdateOverlay(overlayText);
+			// Display feedback implies a sample to show once the clock is calibrated.
+			wchar_t latency[16]=L"--",hud[96];
+			if(haveClockCalibration&&haveDisplayFeedback)swprintf(latency,16,L"%d",int(liveLatencyMs+0.5));
+			swprintf(hud,96,liveMbps<100.0?L"FPS %d   LAT %ls ms   BW %.1f Mbps":L"FPS %d   LAT %ls ms   BW %.0f Mbps",
+				int((haveDisplayFeedback?displayedFps:instantaneousFps)+0.5),latency,liveMbps);
+			renderer.UpdateOverlay(hud);
 			lastOverlay = now;
 		}
 		if (now - lastReport >= std::chrono::seconds(1))
@@ -1137,7 +1037,7 @@ int wmain(int argc, wchar_t **argv)
 						// Renewals must not briefly publish an empty latency window as zero.
 						const double correction=double(offset)-double(hostOffsetMs);
 						if(!haveClockCalibration||std::abs(correction)>5.0){
-							stats.recentLatency.clear();stats.displayLatency.clear();lastValidLatency=Clock::time_point{};lastDisplayLatency=Clock::time_point{};pacer.Reset();
+							stats.recentLatency.clear();stats.displayLatency.clear();lastDisplayLatency=Clock::time_point{};pacer.Reset();
 						}else{
 							for(auto* samples:{&stats.recentLatency,&stats.displayLatency}){
 								for(auto& age:*samples)age-=correction;
@@ -1146,10 +1046,10 @@ int wmain(int argc, wchar_t **argv)
 						}
 					}
 					hostOffsetMs = offset; clockErrorMs = error; calibrationUtcMs = calibratedUtc; haveClockCalibration = true;
-					calibrationMethod="tls_ntp";
 				}
 				fclose(clockFile);
 			}
+			snapshotWanted=GetFileAttributesW(snapshotRequest.c_str())!=INVALID_FILE_ATTRIBUTES;
 			writeStats();
    if(stageTrace.Enabled())pyrowave_device_report_performance_stats(device,StageProfileMessage,&stageTrace,false);
 			lastReport = now;
@@ -1159,6 +1059,8 @@ int wmain(int argc, wchar_t **argv)
 	std::thread receiverThread(NetworkReceiveLoop, socket, frameReady, std::ref(mailboxMutex),
 		std::ref(mailbox), std::ref(mailboxReady), std::ref(networkStats),std::ref(stageTrace));
 	const HANDLE waitHandles[] = { frameReady };
+	unsigned failedInARow=0;
+	auto presentLoop=[&]{
 	while (running.load(std::memory_order_relaxed) &&
 		(!durationSeconds || std::chrono::duration<double>(Clock::now() - start).count() < durationSeconds))
 	{
@@ -1224,9 +1126,9 @@ int wmain(int argc, wchar_t **argv)
    const FrameResult result=decodeFrame(currentFrame,&t5,&t5Return,&t7,stageTrace.Enabled());
    if(result==FrameResult::Invalid)++stats.invalidFrames;
    else if(result==FrameResult::NotReady)++stats.notReadyFrames;
-   const bool readyFrame=result==FrameResult::Drawn||result==FrameResult::Failed;
 			if (result==FrameResult::Drawn)
 			{
+				failedInARow=0;
 				if(canvasBase)renderer.DrawCanvas();
 				if(!gpuPresent){
 				std::memcpy(nv12.data(), y.data(), y.size());
@@ -1247,7 +1149,7 @@ int wmain(int argc, wchar_t **argv)
 				}
 				const auto decodeEnd = Clock::now();
 				if(!gpuPresent)renderer.Draw(nv12.data());
-				if(GetFileAttributesW(snapshotRequest.c_str())!=INVALID_FILE_ATTRIBUTES && renderer.Snapshot(snapshotPath.c_str()))DeleteFileW(snapshotRequest.c_str());
+				if(snapshotWanted&&renderer.Snapshot(snapshotPath.c_str())){DeleteFileW(snapshotRequest.c_str());snapshotWanted=false;}
 				renderer.DrawOverlay();
     if(stageTrace.Enabled()){gpuProbe.End();if(gpuPresent)gpuPresent->WatchRenderCompletion(renderFenceProbe,currentFrame.frame);}
     if(flushBeforePresent)renderer.Context()->Flush();
@@ -1283,7 +1185,6 @@ int wmain(int argc, wchar_t **argv)
 					const int64_t ageMs = int64_t(UtcMs()) - int64_t(currentFrame.captureUtcMs) - hostOffsetMs;
 					if (ageMs >= 0 && ageMs < 5000)
 					{
-						lastValidLatency = presentEnd;
 						const double latency = double(ageMs);
 						stats.latencyMs += latency;
 						++stats.validLatencySamples;
@@ -1294,39 +1195,23 @@ int wmain(int argc, wchar_t **argv)
 				}
 				}
 			}
-   else if(readyFrame){++stats.decodeFailedFrames;if(stageTrace.Enabled()){gpuProbe.Decoded();gpuProbe.End();}}
+   else if(result==FrameResult::Failed){++stats.decodeFailedFrames;
+    // A lost Vulkan device fails every decode without reporting it anywhere else.
+    if(++failedInARow>=120)throw HRESULT(DXGI_ERROR_DEVICE_HUNG);if(stageTrace.Enabled()){gpuProbe.Decoded();gpuProbe.End();}}
 			updateLiveUi();
 		}
 		else
 			updateLiveUi();
 	}
+	};
+	// A lost display device ends this process with a clear code; the host then restarts the stream.
+	int exitCode=0;
+	try{presentLoop();}
+	catch(HRESULT hr){fprintf(stderr,"presentation stopped 0x%08lx, device 0x%08lx\n",(unsigned long)hr,(unsigned long)renderer.Device()->GetDeviceRemovedReason());exitCode=9;}
+	catch(const std::exception&error){fprintf(stderr,"presentation stopped: %s\n",error.what());exitCode=9;}
 
 	running.store(false, std::memory_order_relaxed);
-	if (receiverThread.joinable())
-		receiverThread.join();
+	receiverThread.join();
 	writeStats();
-	const double elapsed = std::max(0.001, std::chrono::duration<double>(Clock::now() - start).count());
-	printf("{\"receiver\":\"PyroWave\",\"display\":\"primary-borderless\",\"width\":%d,\"height\":%d,\"elapsed_s\":%.3f,\"datagrams\":%llu,\"bytes\":%llu,\"complete_frames\":%llu,\"presented_frames\":%llu,\"freshness_dropped_frames\":%llu,\"receive_fps\":%.3f,\"present_fps\":%.3f,\"decode_mean_ms\":%.3f,\"decode_plus_present_mean_ms\":%.3f,\"stats_file\":\"%ls\"}\n",
-		Width, Height, elapsed,
-		(unsigned long long)networkStats.datagrams.load(std::memory_order_relaxed),
-		(unsigned long long)networkStats.bytes.load(std::memory_order_relaxed),
-		(unsigned long long)networkStats.completeFrames.load(std::memory_order_relaxed),
-		(unsigned long long)stats.presentedFrames,
-		(unsigned long long)networkStats.freshnessDrops.load(std::memory_order_relaxed),
-		networkStats.completeFrames.load(std::memory_order_relaxed) / elapsed,
-		stats.presentedFrames / elapsed,
-		stats.presentedFrames ? stats.decodeMs / stats.presentedFrames : 0.0,
-		stats.presentedFrames ? (stats.decodeMs + stats.drawMs) / stats.presentedFrames : 0.0,
-		statsPath.c_str());
-
-	CloseHandle(frameReady);
-	for(auto&slot:partialSlots){if(slot.decoder)pyrowave_decoder_destroy(slot.decoder);slot.planes.reset();}
-	pyrowave_decoder_destroy(decoder);
-	gpuPresent.reset();
-	pyrowave_device_destroy(device);
-	DestroyWindow(overlay);
-	DestroyWindow(window);
-	CloseNetworkSocket(socket);
-	WSACleanup();
-	return 0;
+	return finish(exitCode);
 }

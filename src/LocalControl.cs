@@ -19,7 +19,12 @@ static class LocalControl {
   }finally{read.AsyncWaitHandle.Close();}}
   return bytes;
  }
- public static void Reply(Stream stream,object value){byte[] bytes=Encoding.UTF8.GetBytes(Json.Write(value));stream.Write(BitConverter.GetBytes(bytes.Length),0,4);stream.Write(bytes,0,bytes.Length);}
+ public static void Reply(Stream stream,object value){
+  byte[] bytes=Encoding.UTF8.GetBytes(Json.Write(value)),message=new byte[bytes.Length+4];
+  BitConverter.GetBytes(bytes.Length).CopyTo(message,0);bytes.CopyTo(message,4);
+  var write=stream.BeginWrite(message,0,message.Length,null,null);
+  try{if(!write.AsyncWaitHandle.WaitOne(5000))throw new IOException("Local control reply timed out.");stream.EndWrite(write);}finally{write.AsyncWaitHandle.Close();}
+ }
  static Dictionary<string,object> Call(Dictionary<string,object> request){
   using(var pipe=new NamedPipeClientStream(".","SideWave-"+WindowsIdentity.GetCurrent().User.Value,PipeDirection.InOut,PipeOptions.Asynchronous)){
    pipe.Connect(3000);byte[] tag=Encoding.ASCII.GetBytes(request==null?"INFO":"CTRL");pipe.Write(tag,0,4);
@@ -46,9 +51,14 @@ static class LocalControl {
    if(status){if(request!=null)throw new IOException("Use status or a command, not both.");report=Call(null);exit=0;}
    else{
     if(request==null)throw new IOException("No local operation.");
+    // Read first: afterwards the program may be gone, and quit reports success once it is.
+    int running=Json.S(request,"operation")=="quit"?Json.I(Call(null),"pid"):0;
     var ack=Call(request);if(Json.S(ack,"accepted")!="True")throw new IOException(Json.S(ack,"error","Command rejected."));
     string id=Json.S(ack,"id");
-    if(Json.S(request,"operation")=="quit"){report=ack;exit=0;}
+    if(running!=0){
+     try{using(var app=System.Diagnostics.Process.GetProcessById(running))if(!app.WaitForExit(30000))throw new IOException("SideWave did not exit in time.");}catch(ArgumentException){}
+     report=ack;exit=0;
+    }
     else{
      DateTime limit=DateTime.UtcNow.AddSeconds(90);Dictionary<string,object> state=null;
      while(DateTime.UtcNow<limit){Thread.Sleep(100);state=Call(null);if(Json.S(state,"controlId")==id&&(Json.S(state,"controlState")=="ok"||Json.S(state,"controlState")=="error"))break;}

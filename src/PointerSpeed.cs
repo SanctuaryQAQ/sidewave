@@ -5,20 +5,35 @@ using System.Threading;
 using Microsoft.Win32;
 
 namespace SideWave {
-// Physical panel size from the monitor's EDID, for the GDI device it is attached to.
-static class PanelSize {
- [StructLayout(LayoutKind.Sequential)] struct Luid{public uint Low;public int High;}
- [StructLayout(LayoutKind.Sequential)] struct PathSource{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Flags;}
- [StructLayout(LayoutKind.Sequential)] struct PathTarget{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Technology;public uint Rotation;public uint Scaling;public uint RefreshNumerator,RefreshDenominator;public uint Scanline;public int Available;public uint Flags;}
- [StructLayout(LayoutKind.Sequential)] struct PathInfo{public PathSource Source;public PathTarget Target;public uint Flags;}
+// The active display path that shows a GDI device such as \\.\DISPLAY1.
+static class DisplayPath {
+ [StructLayout(LayoutKind.Sequential)] public struct Luid{public uint Low;public int High;}
+ [StructLayout(LayoutKind.Sequential)] public struct PathSource{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Flags;}
+ [StructLayout(LayoutKind.Sequential)] public struct PathTarget{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Technology;public uint Rotation;public uint Scaling;public uint RefreshNumerator,RefreshDenominator;public uint Scanline;public int Available;public uint Flags;}
+ [StructLayout(LayoutKind.Sequential)] public struct PathInfo{public PathSource Source;public PathTarget Target;public uint Flags;}
  [StructLayout(LayoutKind.Sequential,Size=64)] struct ModeInfo{public uint Type;}
- [StructLayout(LayoutKind.Sequential)] struct Header{public int Type;public uint Size;public Luid Adapter;public uint Id;}
+ [StructLayout(LayoutKind.Sequential)] public struct Header{public int Type;public uint Size;public Luid Adapter;public uint Id;}
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct SourceName{public Header Header;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
- [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct TargetName{public Header Header;public uint Flags;public uint Technology;public ushort Manufacturer,Product;public uint Connector;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)]public string Friendly;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)]public string Path;}
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] public struct TargetName{public Header Header;public uint Flags;public uint Technology;public ushort Manufacturer,Product;public uint Connector;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)]public string Friendly;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)]public string Path;}
  [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags,out uint paths,out uint modes);
  [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags,ref uint paths,[Out]PathInfo[] path,ref uint modes,[Out]ModeInfo[] mode,IntPtr topology);
  [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SourceName request);
- [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TargetName request);
+ [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref TargetName request);
+ public static bool Find(string device,out PathInfo path){
+  path=new PathInfo();uint pathCount,modeCount;if(GetDisplayConfigBufferSizes(2,out pathCount,out modeCount)!=0)return false;
+  var paths=new PathInfo[pathCount];var modes=new ModeInfo[modeCount];
+  if(QueryDisplayConfig(2,ref pathCount,paths,ref modeCount,modes,IntPtr.Zero)!=0)return false;
+  for(int i=0;i<pathCount;i++){
+   var source=new SourceName();source.Header=Request(1,Marshal.SizeOf(source),paths[i].Source.Adapter,paths[i].Source.Id);
+   if(DisplayConfigGetDeviceInfo(ref source)==0&&String.Equals(source.Device,device,StringComparison.OrdinalIgnoreCase)){path=paths[i];return true;}
+  }
+  return false;
+ }
+ public static Header Request(int type,int size,Luid adapter,uint id){return new Header{Type=type,Size=(uint)size,Adapter=adapter,Id=id};}
+}
+
+// Physical panel size from the monitor's EDID, for the GDI device it is attached to.
+static class PanelSize {
  [StructLayout(LayoutKind.Sequential)] struct Point{public int X,Y;}
  [StructLayout(LayoutKind.Sequential)] struct Rect{public int Left,Top,Right,Bottom;}
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct MonitorInfo{public int Size;public Rect Monitor,Work;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
@@ -29,16 +44,9 @@ static class PanelSize {
  // Width in millimetres of the monitor showing a GDI source such as \\.\DISPLAY1; 0 when unknown.
  public static int WidthMm(string device){
   try{
-   uint pathCount,modeCount;if(GetDisplayConfigBufferSizes(2,out pathCount,out modeCount)!=0)return 0;
-   var paths=new PathInfo[pathCount];var modes=new ModeInfo[modeCount];
-   if(QueryDisplayConfig(2,ref pathCount,paths,ref modeCount,modes,IntPtr.Zero)!=0)return 0;
-   for(int i=0;i<pathCount;i++){
-    var source=new SourceName();source.Header.Type=1;source.Header.Size=(uint)Marshal.SizeOf(source);source.Header.Adapter=paths[i].Source.Adapter;source.Header.Id=paths[i].Source.Id;
-    if(DisplayConfigGetDeviceInfo(ref source)!=0||!String.Equals(source.Device,device,StringComparison.OrdinalIgnoreCase))continue;
-    var target=new TargetName();target.Header.Type=2;target.Header.Size=(uint)Marshal.SizeOf(target);target.Header.Adapter=paths[i].Target.Adapter;target.Header.Id=paths[i].Target.Id;
-    if(DisplayConfigGetDeviceInfo(ref target)!=0)return 0;
-    return EdidWidthMm(target.Path);
-   }
+   DisplayPath.PathInfo path;if(!DisplayPath.Find(device,out path))return 0;
+   var target=new DisplayPath.TargetName();target.Header=DisplayPath.Request(2,Marshal.SizeOf(target),path.Target.Adapter,path.Target.Id);
+   return DisplayPath.DisplayConfigGetDeviceInfo(ref target)==0?EdidWidthMm(target.Path):0;
   }catch(Exception e){Paths.Log("display","Panel size unavailable: "+e.Message);}
   return 0;
  }
@@ -63,50 +71,31 @@ static class PanelSize {
 // chose and sets it again after plugging, through the DisplayConfig DPI requests the Settings
 // app uses (steps relative to the recommended scale).
 static class DisplayScale {
- [StructLayout(LayoutKind.Sequential)] struct Luid{public uint Low;public int High;}
- [StructLayout(LayoutKind.Sequential)] struct PathSource{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Flags;}
- [StructLayout(LayoutKind.Sequential)] struct PathTarget{public Luid Adapter;public uint Id;public uint ModeIndex;public uint Technology;public uint Rotation;public uint Scaling;public uint RefreshNumerator,RefreshDenominator;public uint Scanline;public int Available;public uint Flags;}
- [StructLayout(LayoutKind.Sequential)] struct PathInfo{public PathSource Source;public PathTarget Target;public uint Flags;}
- [StructLayout(LayoutKind.Sequential,Size=64)] struct ModeInfo{public uint Type;}
- [StructLayout(LayoutKind.Sequential)] struct Header{public int Type;public uint Size;public Luid Adapter;public uint Id;}
- [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct SourceName{public Header Header;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
- [StructLayout(LayoutKind.Sequential)] struct GetScale{public Header Header;public int Minimum,Current,Maximum;}
- [StructLayout(LayoutKind.Sequential)] struct SetScale{public Header Header;public int Relative;}
- [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags,out uint paths,out uint modes);
- [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags,ref uint paths,[Out]PathInfo[] path,ref uint modes,[Out]ModeInfo[] mode,IntPtr topology);
- [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SourceName request);
+ [StructLayout(LayoutKind.Sequential)] struct GetScale{public DisplayPath.Header Header;public int Minimum,Current,Maximum;}
+ [StructLayout(LayoutKind.Sequential)] struct SetScale{public DisplayPath.Header Header;public int Relative;}
  [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref GetScale request);
  [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(ref SetScale request);
  static readonly int[] Steps={100,125,150,175,200,225,250,300,350,400,450,500};
- static bool Source(string device,out Header header){
-  header=new Header();uint pathCount,modeCount;if(GetDisplayConfigBufferSizes(2,out pathCount,out modeCount)!=0)return false;
-  var paths=new PathInfo[pathCount];var modes=new ModeInfo[modeCount];
-  if(QueryDisplayConfig(2,ref pathCount,paths,ref modeCount,modes,IntPtr.Zero)!=0)return false;
-  for(int i=0;i<pathCount;i++){
-   var name=new SourceName();name.Header.Type=1;name.Header.Size=(uint)Marshal.SizeOf(name);name.Header.Adapter=paths[i].Source.Adapter;name.Header.Id=paths[i].Source.Id;
-   if(DisplayConfigGetDeviceInfo(ref name)==0&&String.Equals(name.Device,device,StringComparison.OrdinalIgnoreCase)){header=name.Header;return true;}
-  }
-  return false;
+ static bool Read(string device,out GetScale scale){
+  scale=new GetScale();DisplayPath.PathInfo path;if(!DisplayPath.Find(device,out path))return false;
+  scale.Header=DisplayPath.Request(-3,Marshal.SizeOf(scale),path.Source.Adapter,path.Source.Id);
+  return DisplayConfigGetDeviceInfo(ref scale)==0;
  }
  // Current scale in percent (0 when unknown); isDefault is true at the recommended scale.
  public static int Get(string device,out bool isDefault){
   isDefault=false;
   try{
-   Header h;if(!Source(device,out h))return 0;
-   var g=new GetScale();g.Header=h;g.Header.Type=-3;g.Header.Size=(uint)Marshal.SizeOf(g);
-   if(DisplayConfigGetDeviceInfo(ref g)!=0)return 0;
+   GetScale g;if(!Read(device,out g))return 0;
    int index=-g.Minimum+g.Current;isDefault=g.Current==0;
    return index>=0&&index<Steps.Length?Steps[index]:0;
   }catch{return 0;}
  }
  public static bool Set(string device,int percent){
   try{
-   Header h;if(!Source(device,out h))return false;
-   var g=new GetScale();g.Header=h;g.Header.Type=-3;g.Header.Size=(uint)Marshal.SizeOf(g);
-   if(DisplayConfigGetDeviceInfo(ref g)!=0)return false;
+   GetScale g;if(!Read(device,out g))return false;
    int index=Array.IndexOf(Steps,percent);if(index<0)return false;
    int relative=index+g.Minimum;if(relative<g.Minimum||relative>g.Maximum)return false;
-   var x=new SetScale();x.Header=h;x.Header.Type=-4;x.Header.Size=(uint)Marshal.SizeOf(x);x.Relative=relative;
+   var x=new SetScale{Relative=relative};x.Header=DisplayPath.Request(-4,Marshal.SizeOf(x),g.Header.Adapter,g.Header.Id);
    return DisplayConfigSetDeviceInfo(ref x)==0;
   }catch{return false;}
  }
@@ -193,12 +182,12 @@ sealed class PointerSpeedMatch:IDisposable {
   // Physical coordinates on every monitor.
   SetThreadDpiAwarenessContext(new IntPtr(-4));
   IntPtr timer=CreateWaitableTimerExW(IntPtr.Zero,IntPtr.Zero,2,0x1F0003);
-  Rect area=new Rect();long nextLookup=0;
+  Rect area=new Rect();var sinceLookup=System.Diagnostics.Stopwatch.StartNew();bool located=false;
   try{
    while(!stopping){
     long due=-20000; // 2 ms
     if(timer!=IntPtr.Zero&&SetWaitableTimer(timer,ref due,0,IntPtr.Zero,IntPtr.Zero,false))WaitForSingleObject(timer,10);else Thread.Sleep(2);
-    long now=Environment.TickCount;if(now>=nextLookup){area=Find();nextLookup=now+1000;}
+    if(!located||sinceLookup.ElapsedMilliseconds>=1000){area=Find();located=true;sinceLookup.Restart();}
     Point p;if(!GetCursorPos(out p))continue;
     bool inside=p.X>=area.Left&&p.X<area.Right&&p.Y>=area.Top&&p.Y<area.Bottom;
     if(inside&&applied==0){int target=Target(SavedSpeed(),factor);if(target!=SavedSpeed())Apply(target);}

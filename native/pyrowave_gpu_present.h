@@ -38,10 +38,6 @@ public:
     }
     void WatchRenderCompletion(StageFenceProbe&probe,uint32_t frame){Check(context->Signal(fence.Get(),++timeline));probe.Watch(fence.Get(),timeline,frame);}
     void Views(ID3D11ShaderResourceView** out){for(int p=0;p<3;++p)out[p]=views[p].Get();}
-    bool DecodeAndDraw(Nv12Renderer&renderer,pyrowave_decoder decoder,StageGpuProbe*probe=nullptr,StageFenceProbe*fenceProbe=nullptr,uint32_t frame=0,uint64_t*t5Return=nullptr,uint64_t*t7=nullptr,uint64_t*t5Submit=nullptr){
-        if(!Decode(decoder,probe,fenceProbe,frame,t5Return,t7,t5Submit))return false;
-        ID3D11ShaderResourceView* planeViews[3];Views(planeViews);renderer.DrawGpuPlanes(planeViews);return true;
-    }
     // Decodes into the shared planes; D3D11 work submitted afterwards may read them.
     bool Decode(pyrowave_decoder decoder,StageGpuProbe*probe=nullptr,StageFenceProbe*fenceProbe=nullptr,uint32_t frame=0,uint64_t*t5Return=nullptr,uint64_t*t7=nullptr,uint64_t*t5Submit=nullptr){
         Check(context->Signal(fence.Get(),++timeline));

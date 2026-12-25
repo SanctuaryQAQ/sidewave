@@ -27,7 +27,6 @@ class Nv12Renderer {
     ComPtr<ID3D11RenderTargetView> frameTarget;
     ComPtr<ID3D11VideoProcessorInputView> inputView;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
-    ComPtr<IDXGISurface1> surface;
     int width=0,height=0;
     HWND owner=nullptr;
     ComPtr<ID3D11VertexShader> planeVertex;
@@ -126,16 +125,26 @@ public:
         dedicatedVideoBytes=actualDesc.DedicatedVideoMemory;sharedSystemBytes=actualDesc.SharedSystemMemory;
         for(UINT a=0;;++a){ComPtr<IDXGIAdapter1>candidate;if(factory->EnumAdapters1(a,&candidate)==DXGI_ERROR_NOT_FOUND)break;DXGI_ADAPTER_DESC1 ad{};if(FAILED(candidate->GetDesc1(&ad)))continue;for(UINT o=0;;++o){ComPtr<IDXGIOutput>display;if(candidate->EnumOutputs(o,&display)==DXGI_ERROR_NOT_FOUND)break;DXGI_OUTPUT_DESC desc{};if(SUCCEEDED(display->GetDesc(&desc))&&desc.AttachedToDesktop&&desc.Monitor==monitor){panelVendor=ad.VendorId;fwprintf(stderr,L"Panel output adapter: %ls, vendor %04x, display %ls\n",ad.Description,ad.VendorId,desc.DeviceName);}}}
         fprintf(stderr,"Render/panel vendors: %04x/%04x\n",adapterVendor,panelVendor);
+        stage="output";
+        Check(swap->GetBuffer(0,IID_PPV_ARGS(&output)));
+        Check(device->CreateRenderTargetView(output.Get(),nullptr,&frameTarget));
+        factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
+        if(waitablePresent){
+            ComPtr<IDXGISwapChain2> lowLatency;Check(swap.As(&lowLatency));Check(lowLatency->SetMaximumFrameLatency(1));
+            frameLatencyReady=lowLatency->GetFrameLatencyWaitableObject();if(!frameLatencyReady)throw E_FAIL;
+        }else{ComPtr<IDXGIDevice1> dxgi;if(SUCCEEDED(device.As(&dxgi)))Check(dxgi->SetMaximumFrameLatency(1));}
+    }
+    // The CPU fallback converts NV12 with the video processor; the GPU path never needs one.
+    void PrepareCpuDraw(){
+        if(processor)return;
         stage="video_interfaces";
         Check(device.As(&video));Check(context.As(&videoContext));
-        Check(swap->GetBuffer(0,IID_PPV_ARGS(&output)));Check(output.As(&surface));
-        Check(device->CreateRenderTargetView(output.Get(),nullptr,&frameTarget));
         D3D11_TEXTURE2D_DESC tex{};tex.Width=inputWidth;tex.Height=inputHeight;tex.MipLevels=1;tex.ArraySize=1;
         tex.Format=DXGI_FORMAT_NV12;tex.SampleDesc.Count=1;tex.Usage=D3D11_USAGE_DEFAULT;tex.BindFlags=0;
         stage="nv12_texture";Check(device->CreateTexture2D(&tex,nullptr,&input));
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};content.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         content.InputFrameRate={165,1};content.OutputFrameRate={165,1};content.InputWidth=inputWidth;content.InputHeight=inputHeight;
-        content.OutputWidth=w;content.OutputHeight=h;content.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        content.OutputWidth=width;content.OutputHeight=height;content.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         stage="video_enumerator";Check(video->CreateVideoProcessorEnumerator(&content,&enumerator));stage="video_processor";Check(video->CreateVideoProcessor(enumerator.Get(),0,&processor));
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};iv.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
         stage="input_view";Check(video->CreateVideoProcessorInputView(input.Get(),enumerator.Get(),&iv,&inputView));
@@ -152,19 +161,13 @@ public:
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE outColor{};outColor.RGB_Range=0;
         videoContext->VideoProcessorSetStreamColorSpace(processor.Get(),0,&inColor);
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&outColor);
-        factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
-        if(waitablePresent){
-            ComPtr<IDXGISwapChain2> lowLatency;Check(swap.As(&lowLatency));Check(lowLatency->SetMaximumFrameLatency(1));
-            frameLatencyReady=lowLatency->GetFrameLatencyWaitableObject();if(!frameLatencyReady)throw E_FAIL;
-        }else{ComPtr<IDXGIDevice1> dxgi;if(SUCCEEDED(device.As(&dxgi)))Check(dxgi->SetMaximumFrameLatency(1));}
     }
     void Draw(const unsigned char* data){
+        PrepareCpuDraw();
         context->UpdateSubresource(input.Get(),0,nullptr,data,inputWidth,inputWidth*inputHeight*3/2);
         D3D11_VIDEO_PROCESSOR_STREAM stream{};stream.Enable=TRUE;stream.pInputSurface=inputView.Get();
         Check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),0,1,&stream));
     }
-    HDC GetDC(){HDC dc=nullptr;Check(surface->GetDC(FALSE,&dc));return dc;}
-    void Present(){Check(surface->ReleaseDC(nullptr));Check(swap->Present(0,presentFlags));}
     void PresentVideo(){Check(swap->Present(0,presentFlags));}
     bool Snapshot(const wchar_t*path){return SaveD3dSnapshot(device.Get(),context.Get(),output.Get(),path);}
     UINT LastPresentId(){UINT id=0;swap->GetLastPresentCount(&id);return id;}

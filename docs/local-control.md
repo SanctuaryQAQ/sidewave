@@ -41,8 +41,9 @@ parameters leave the active video engines running. `stop-video` stops only
 video; `disconnect` also releases the display and connection. `--quit` requests
 application exit. Display operations require sender mode.
 
-Exit code 0 means the operation completed successfully, except `--quit`, whose
-reply acknowledges the exit request. Exit code 1 indicates rejection/failure.
+Exit code 0 means the operation completed successfully. `--quit` returns once the
+application has ended, so its files can be replaced right away; it waits up to
+30 seconds. Exit code 1 indicates rejection/failure.
 `--status` returns the INFO object; other completed commands return
 `passed`, `id` and `state`. INFO includes `controlApi`, `controlId`,
 `controlState`, `controlError`, `busy`, `lastStatus`, connection/display IDs,
@@ -51,8 +52,11 @@ well as persisted configuration.
 
 INFO also reports `senderPid`, `senderExitDiagnostic`, `videoRequested`,
 `senderVideoRecoveries` and `senderRecoveryAttempts`. A live TLS connection is
-distinct from `streaming`: an unexpectedly exited sender triggers at most
-three video recovery attempts, preserving the connection and display lease.
+distinct from `streaming`: a sender or receiver component that exits
+unexpectedly triggers at most three video recovery attempts, preserving the
+connection and display lease. Both count as `senderVideoRecoveries`. A desktop
+capture interrupted by a mode change, UAC prompt or lock screen resumes inside the
+running sender and is not counted.
 Explicit Stop/Disconnect or a closed receiver window cancels recovery. The sender's live
 statistics include `udp_buffer_pressure_retries_total` for temporary UDP
 submission pressure.

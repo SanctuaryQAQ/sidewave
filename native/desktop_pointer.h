@@ -36,6 +36,8 @@ class DesktopPointer {
   Check(device->CreateBuffer(&cb,nullptr,&constants));
  }
 public:
+ // After a failed Draw: forget the shape so that the next Draw reads it again.
+ void Reset(){bytes.clear();info={};shape.Reset();shapeView.Reset();background.Reset();backgroundView.Reset();}
  // Screen-space rectangle last composed by Draw, clipped to the output.
  bool Bounds(int width,int height,RECT&r)const{
   if(!position.Visible||!info.Width||!info.Height)return false;
@@ -69,7 +71,7 @@ public:
    Check(device->CreateTexture2D(&td,&sd,&shape));Check(device->CreateShaderResourceView(shape.Get(),nullptr,&shapeView));
    Check(device->CreateTexture2D(&td,nullptr,&background));Check(device->CreateShaderResourceView(background.Get(),nullptr,&backgroundView));
   }
-  if(!vertex)Init(device,texture);
+  if(!constants)Init(device,texture); // created last, so a failed Init runs again
   const int w=int(info.Width),h=info.Type==DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME?int(info.Height/2):int(info.Height);
   const int x=position.Position.x,y=position.Position.y;
   int left=std::max(0,x),top=std::max(0,y),right=std::min(width,x+w),bottom=std::min(height,y+h);

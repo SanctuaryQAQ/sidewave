@@ -65,10 +65,46 @@ class SenderRecoveryTests {
   var newRun=new EngineExitState();newRun.Error("new failure");oldRun.Error("late old callback");
   Check(newRun.Summary(1,22).EndsWith("new failure"),"Previous process callback contaminated new diagnostics.");
  }
+ static bool Throws(Action action){try{action();return false;}catch(IOException){return true;}}
+ static void StopRequest(){
+  string folder=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),marker=Path.Combine(folder,"quit.marker");
+  if(File.Exists(marker))File.Delete(marker);
+  using(var engine=new Engine(Assembly.GetExecutingAssembly().Location,Path.Combine(folder,"engine-fixture"))){
+   engine.Start("--quit-child");Thread.Sleep(300);Check(engine.Alive,"Quit fixture did not start.");engine.Stop();
+   Check(File.Exists(marker),"A component without a window was killed instead of asked to finish.");File.Delete(marker);
+   // Exit and the owner may stop the same component at once.
+   engine.Start("--quit-child");Exception error=null;
+   var both=new Thread[4];for(int i=0;i<both.Length;i++){both[i]=new Thread(()=>{try{engine.Stop();}catch(Exception e){error=e;}});both[i].Start();}
+   foreach(var t in both)t.Join();Check(error==null&&!engine.Alive&&engine.Pid==0,"Concurrent stop failed: "+error);
+  }
+  if(File.Exists(marker))File.Delete(marker);
+ }
+ static void DamagedSettings(){
+  string role="recovery-test-"+Guid.NewGuid().ToString("N"),path=Path.Combine(Paths.Root,role+".json");
+  try{
+   Check(Settings.Load(role).Fps==new Settings().Fps,"Missing settings did not give the defaults.");
+   var s=new Settings{Fps=165,LastPin="pin"};s.Peers["a"]="b";s.Save(role);
+   foreach(string damage in new[]{"","\0\0\0\0","{\"Fps\":165,\"Pee","null"}){
+    File.WriteAllText(path,damage);var back=Settings.Load(role);
+    Check(back.Fps==165&&back.LastPin=="pin"&&back.Peers["a"]=="b","Damaged settings lost the pairing.");
+   }
+   File.WriteAllText(path+".bak","");Check(Throws(()=>Settings.Load(role)),"Two damaged copies were replaced by defaults.");
+   s.ForgetTokens(role);File.WriteAllText(path,"");Check(Settings.Load(role).Peers.Count==0,"A forgotten pairing came back.");
+  }finally{foreach(string f in new[]{path,path+".bak",path+".tmp"})if(File.Exists(f))File.Delete(f);}
+ }
+ static void StreamOptions(){
+  var a=new Settings();var b=new Settings();Check(a.StreamKey()==b.StreamKey(),"Equal settings differ.");
+  b.Chroma444=!b.Chroma444;Check(a.StreamKey()!=b.StreamKey(),"A changed option would not restart the stream.");
+  a.CopyStreamOptions(b);Check(a.StreamKey()==b.StreamKey(),"Copied options differ.");
+  var request=Json.Read("{\"on\":true,\"n\":5,\"text\":\"true\"}");
+  Check(Json.Flag(request,"on",false)&&Json.Flag(request,"missing",true)&&Json.Int(request,"n",1)==5&&Json.Int(request,"missing",7)==7,"Request fields were misread.");
+  Check(Throws(()=>Json.Flag(request,"text",false))&&Throws(()=>Json.Int(request,"text",0)),"A wrong field type was accepted.");
+ }
  public static int Main(string[] args){
   if(args.Length>0&&args[0]=="--crash-child"){Console.Error.WriteLine(new String('x',4096)+"UDP send failed: 10055");Thread.Sleep(100);return 22;}
   if(args.Length>0&&args[0]=="--wait-child"){Console.Error.WriteLine("running");Thread.Sleep(15000);return 0;}
-  try{Policy();GpuPolicy();EngineProcess();File.WriteAllText(args[0],Json.Write(new{passed=true,checks=checks,processExitCode=22,maxAutomaticRetries=3}));return 0;}
+  if(args.Length>0&&args[0]=="--quit-child"){if(Console.In.ReadLine()=="quit")File.WriteAllText(Path.Combine(Paths.Bin,"quit.marker"),"");return 0;}
+  try{Policy();GpuPolicy();EngineProcess();StopRequest();DamagedSettings();StreamOptions();File.WriteAllText(args[0],Json.Write(new{passed=true,checks=checks,processExitCode=22,maxAutomaticRetries=3}));return 0;}
   catch(Exception e){File.WriteAllText(args[0],Json.Write(new{passed=false,checks=checks,error=e.ToString()}));return 1;}
  }
 }

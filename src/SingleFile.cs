@@ -69,7 +69,7 @@ static class SingleFile {
  // Asks a running older copy to exit, then moves it aside so the new folder can take its place.
  static void Retire(string target,string app){
   if(File.Exists(app))try{
-   using(var quit=Process.Start(new ProcessStartInfo(app,"--quit"){UseShellExecute=false,CreateNoWindow=true}))quit.WaitForExit(15000);
+   using(var quit=Process.Start(new ProcessStartInfo(app,"--quit"){UseShellExecute=false,CreateNoWindow=true}))quit.WaitForExit(45000);
   }catch(Exception e){Paths.Log("startup","Previous copy did not accept quit: "+e.Message);}
   string old=target+".old-"+Guid.NewGuid().ToString("N");
   for(int attempt=0;;attempt++){

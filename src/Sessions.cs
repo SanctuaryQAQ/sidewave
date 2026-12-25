@@ -34,18 +34,21 @@ class ClientService:IDisposable {
  }
  public void ForgetPairings(){lock(gate){settings.ForgetTokens("client");if(active!=null)active.Close();}}
  public void Start(){
-  FullChainLatency.Start();
+  // May be called again after a failure, for example while another copy still holds a port.
   listener.Start(4);
-  discovery=new Discovery(settings.DeviceId,()=>new{type="client",protocol=1,id=settings.DeviceId,name=Environment.MachineName,
-    width=ScreenInfo.Width(),height=ScreenInfo.Height(),hz=ScreenInfo.Hz(),busy=occupied});
+  try{discovery=new Discovery(settings.DeviceId,()=>new{type="client",protocol=1,id=settings.DeviceId,name=Environment.MachineName,
+    width=ScreenInfo.Width(),height=ScreenInfo.Height(),hz=ScreenInfo.Hz(),busy=occupied});}
+  catch{listener.Stop();throw;}
+  FullChainLatency.Start();
   new Thread(Accept){IsBackground=true,Name="Control accept"}.Start();Say("等待局域网主机连接");
  }
  void Accept(){
   while(!stop)try{
    TcpClient t=listener.AcceptTcpClient();
    if(!pending.Wait(0)){t.Close();continue;}
-   new Thread(()=>{try{Serve(t);}catch(Exception e){if(!stop)Say("连接已结束："+e.Message);}finally{pending.Release();}}){IsBackground=true}.Start();
-  }catch(SocketException){if(stop)break;}
+   try{new Thread(()=>{try{Serve(t);}catch(Exception e){if(!stop)Say("连接已结束："+e.Message);}finally{pending.Release();}}){IsBackground=true}.Start();}
+   catch{pending.Release();t.Close();throw;}
+  }catch(Exception e){if(stop)break;Paths.Log("client","Accept failed: "+e.Message);Thread.Sleep(200);}
  }
  void Serve(TcpClient t){
   bool owns=false;
@@ -96,12 +99,8 @@ class ClientService:IDisposable {
       }
       else if(type=="start"){
        int w=Json.I(request,"width"),h=Json.I(request,"height"),fps=Json.I(request,"fps");VideoSecret.ValidateMode(w,h,fps);
-       object encryption;bool encrypted=true;if(request.TryGetValue("encryptedVideo",out encryption)){if(!(encryption is bool))throw new IOException("Invalid video mode.");encrypted=(bool)encryption;}
-       object tearingValue;bool tearing=false;if(request.TryGetValue("allowTearing",out tearingValue)){if(!(tearingValue is bool))throw new IOException("Invalid presentation mode.");tearing=(bool)tearingValue;}
-       object cursorValue;bool clientCursor=false;if(request.TryGetValue("clientCursor",out cursorValue)){if(!(cursorValue is bool))throw new IOException("Invalid cursor mode.");clientCursor=(bool)cursorValue;}
-       // Hosts that predate the colour option always encode 4:4:4.
-       object chromaValue;bool chroma444=true;if(request.TryGetValue("chroma444",out chromaValue)){if(!(chromaValue is bool))throw new IOException("Invalid colour mode.");chroma444=(bool)chromaValue;}
-       object rioValue;bool receiveRio=false;if(request.TryGetValue("rioReceive",out rioValue)){if(!(rioValue is bool))throw new IOException("Invalid receive transport.");receiveRio=(bool)rioValue;}
+       bool encrypted=Json.Flag(request,"encryptedVideo",true),tearing=Json.Flag(request,"allowTearing",false),clientCursor=Json.Flag(request,"clientCursor",false),receiveRio=Json.Flag(request,"rioReceive",false);
+       bool chroma444=Json.Flag(request,"chroma444",true); // hosts that predate the colour option always encode 4:4:4
        int receiveCpu=Json.I(request,"receiveCpu",-1);if(receiveCpu<-1||receiveCpu>63)throw new IOException("Invalid receiver processor index.");
        byte[] secret=Convert.FromBase64String(Json.S(request,"secret"));string file=VideoSecret.Save(secret,"receiver");
        string peer=((IPEndPoint)t.Client.RemoteEndPoint).Address.ToString();
@@ -139,31 +138,32 @@ class HostLink:IDisposable {
  readonly Settings settings;
  Wire wire;TcpClient tcp;DisplayLease display;PointerSpeedMatch pointer;
  readonly Engine sender=new Engine("SideWave-Sender.exe","sender");
- bool appliedProtection,appliedSegmentation,appliedEncryption,plainSupported,appliedTearing,tearingSupported,appliedClientCursor,clientCursorSupported,snapshotSupported,rioReceiveSupported,receiveAffinitySupported,partialSupported,chroma420Supported,appliedChroma444;
- int appliedProtectionBytes,appliedPacing;
- bool appliedBackpressure,appliedPipeline,appliedSkipImmediate,appliedPartialFrames,appliedCaptureOnUpdate,appliedRio,appliedConnected,appliedRioReceive;int appliedSendBuffer,appliedReceiveCpu,appliedSendWindow;
+ bool plainSupported,tearingSupported,clientCursorSupported,snapshotSupported,rioReceiveSupported,receiveAffinitySupported,partialSupported,chroma420Supported;
+ // Mode and options of the running stream, and the receiver's answer that started it.
+ string applied="";Dictionary<string,object> started;
  public string PeerId,Ip,Name,ConnectionId;public int NativeWidth,NativeHeight,PanelHz,VirtualHz;
  public int ReceiverPid,EffectiveFps,LinkBudgetMbps;int localLinkMbps,remoteLinkMbps;
  // Reported adapter speeds from connection time; 0 means unknown.
  public int LocalLinkMbps{get{return localLinkMbps;}}
  public int RemoteLinkMbps{get{return remoteLinkMbps;}}
  public bool Connected{get{return wire!=null;}}
- public string DisplayName{get{return display==null?"":display.Display;}}
+ // Also read by the local status thread while the display is being released.
+ public string DisplayName{get{var d=display;return d==null?"":d.Display;}}
  public bool Streaming{get{return sender.Alive;}}
  public bool VideoRequested{get;private set;}
  public int SenderPid{get{return sender.Pid;}}
  public string SenderExitDiagnostic{get{return sender.ExitDiagnostic;}}
  public int? SenderExitCode{get{return sender.ExitCode;}}
- public bool HasDisplay{get{return display!=null&&display.Alive;}}
+ public bool HasDisplay{get{var d=display;return d!=null&&d.Alive;}}
  public event Action<string> Status;
  void Say(string s){Paths.Log("host",s);var h=Status;if(h!=null)h(s);}
  public HostLink(Settings s){settings=s;}
  public void Connect(string address,string code=""){
   DropConnection(true);IPAddress ip;if(!IPAddress.TryParse(address,out ip)||ip.AddressFamily!=AddressFamily.InterNetwork)throw new Exception("请输入有效的 IPv4 地址。");
   tcp=new TcpClient();var result=tcp.BeginConnect(ip,55166,null,null);
-  if(!result.AsyncWaitHandle.WaitOne(5000)){tcp.Close();throw new Exception("连接超时，请检查副机软件与专用网络防火墙。");}
-  tcp.EndConnect(result);localLinkMbps=NetworkLink.Mbps(((IPEndPoint)tcp.Client.LocalEndPoint).Address);
   try{
+   if(!result.AsyncWaitHandle.WaitOne(5000))throw new Exception("连接超时，请检查副机软件与专用网络防火墙。");
+   tcp.EndConnect(result);localLinkMbps=NetworkLink.Mbps(((IPEndPoint)tcp.Client.LocalEndPoint).Address);
    string expected=address==settings.LastIp?settings.LastPin:"";
    // On DHCP changes the identity and saved certificate are checked after hello.
    wire=new Wire(tcp,false,null,expected);
@@ -181,7 +181,9 @@ class HostLink:IDisposable {
    var ready=wire.Read();if(Json.S(ready,"type")!="ready")throw new Exception(Json.S(ready,"message","配对失败。"));
    string token=Json.S(ready,"token");if(token!="")settings.SaveToken(PeerId,Convert.FromBase64String(token));
    settings.LastId=PeerId;settings.LastIp=address;settings.LastPin=wire.Pin;settings.Save("host");
-   receiveAffinitySupported=Json.S(challenge,"supportsReceiveAffinity")=="True";rioReceiveSupported=Json.S(challenge,"supportsRioReceive")=="True";snapshotSupported=Json.S(challenge,"supportsSnapshotCadence")=="True";plainSupported=Json.S(challenge,"supportsPlainVideo")=="True";tearingSupported=Json.S(challenge,"supportsTearingMode")=="True";partialSupported=Json.S(challenge,"supportsPartialFrames")=="True";chroma420Supported=Json.S(challenge,"supportsChroma420")=="True";clientCursorSupported=Json.S(challenge,"supportsClientCursor")=="True";NativeWidth=Json.I(challenge,"width");NativeHeight=Json.I(challenge,"height");PanelHz=Json.I(challenge,"hz");remoteLinkMbps=Json.I(challenge,"linkMbps");
+   Func<string,bool> supports=n=>Json.S(challenge,"supports"+n)=="True";
+   receiveAffinitySupported=supports("ReceiveAffinity");rioReceiveSupported=supports("RioReceive");snapshotSupported=supports("SnapshotCadence");plainSupported=supports("PlainVideo");tearingSupported=supports("TearingMode");partialSupported=supports("PartialFrames");chroma420Supported=supports("Chroma420");clientCursorSupported=supports("ClientCursor");
+   NativeWidth=Json.I(challenge,"width");NativeHeight=Json.I(challenge,"height");PanelHz=Json.I(challenge,"hz");remoteLinkMbps=Json.I(challenge,"linkMbps");
    VideoSecret.FitMode(ref NativeWidth,ref NativeHeight);VideoSecret.ValidateMode(NativeWidth,NativeHeight,120);
    Name=Json.S(ready,"name");ConnectionId=Json.S(ready,"connection");Ip=address;
    Calibrate();Paths.Log("host","Control session "+ConnectionId+" peer "+PeerId);Say("已连接 "+Name);
@@ -200,7 +202,11 @@ class HostLink:IDisposable {
  }
  public void Apply(int w,int h,int fps,int budget){
   if(wire==null)throw new Exception("请先连接副机。");VideoSecret.ValidateMode(w,h,fps);
-  if(Streaming&&HasDisplay&&settings.Width==w&&settings.Height==h&&settings.Fps==fps&&settings.BudgetMbps==budget&&appliedProtection==settings.PacketProtection&&appliedProtectionBytes==settings.ProtectionPacketBytes&&appliedPacing==settings.SendPacingMbps&&appliedBackpressure==settings.CaptureBackpressure&&appliedPipeline==settings.PipelinedSend&&appliedSkipImmediate==settings.SkipImmediateSend&&appliedPartialFrames==settings.PartialFrames&&appliedChroma444==settings.Chroma444&&appliedCaptureOnUpdate==settings.CaptureOnUpdate&&appliedRio==settings.RioSend&&appliedRioReceive==settings.RioReceive&&appliedReceiveCpu==settings.ReceiveCpu&&appliedConnected==settings.ConnectedUdp&&appliedSendBuffer==settings.SendBufferBytes&&appliedSendWindow==settings.SendWindow&&appliedSegmentation==settings.UdpSegmentation&&appliedEncryption==settings.VideoEncryption&&appliedTearing==settings.AllowTearing&&appliedClientCursor==settings.ClientCursor){Say("画面设置已是当前值。");return;}
+  string wanted=w+"x"+h+"|"+fps+"|"+budget+"|"+settings.StreamKey();
+  if(Streaming&&HasDisplay&&applied==wanted){
+   // Pointer matching runs on this side only and changes without restarting the stream.
+   StartPointerMatch(w,h);settings.Save("host");Say("画面设置已是当前值。");return;
+  }
   if(!settings.VideoEncryption&&!plainSupported)throw new IOException("副机需要升级才能使用明文视频。Receiver update required for plaintext video.");
   if(settings.AllowTearing&&!tearingSupported)throw new IOException("副机需要升级才能使用低延迟显示。Receiver update required for low latency presentation.");
   if(settings.ClientCursor&&!clientCursorSupported)throw new IOException("副机需要升级才能使用本地硬件光标。Receiver update required for client cursor.");
@@ -227,12 +233,13 @@ class HostLink:IDisposable {
    RestoreScale();
    byte[] secret=Secrets.Random(44);string secretFile=VideoSecret.Save(secret,"sender");
    bool chroma444=settings.Chroma444||!chroma420Supported;
-   Calibrate();var started=wire.Call(new{type="start",chroma444=chroma444,width=w,height=h,fps=fps,captureTimestampKind="desktop_update",encryptedVideo=settings.VideoEncryption,allowTearing=settings.AllowTearing,clientCursor=settings.ClientCursor,rioReceive=settings.RioReceive,receiveCpu=settings.ReceiveCpu,secret=Convert.ToBase64String(secret)});ReceiverPid=Json.I(started,"receiverPid");
-   if(Json.S(started,"encryptedVideo","True")!=(settings.VideoEncryption?"True":"False"))throw new IOException("Video mode negotiation failed.");
-   if(Json.S(started,"allowTearing","False")!=(settings.AllowTearing?"True":"False"))throw new IOException("Presentation mode negotiation failed.");
-   if(Json.S(started,"clientCursor","False")!=(settings.ClientCursor?"True":"False"))throw new IOException("Cursor mode negotiation failed; update the receiver.");
-   if(Json.S(started,"rioReceive","False")!=(settings.RioReceive?"True":"False"))throw new IOException("Receive transport negotiation failed; update the receiver.");
-   if(Json.S(started,"chroma444","True")!=(chroma444?"True":"False"))throw new IOException("Colour mode negotiation failed; update the receiver.");
+   Calibrate();started=wire.Call(new{type="start",chroma444=chroma444,width=w,height=h,fps=fps,captureTimestampKind="desktop_update",encryptedVideo=settings.VideoEncryption,allowTearing=settings.AllowTearing,clientCursor=settings.ClientCursor,rioReceive=settings.RioReceive,receiveCpu=settings.ReceiveCpu,secret=Convert.ToBase64String(secret)});ReceiverPid=Json.I(started,"receiverPid");
+   Action<string,bool,string,string> agreed=(field,value,missing,error)=>{if(Json.S(started,field,missing)!=value.ToString())throw new IOException(error);};
+   agreed("encryptedVideo",settings.VideoEncryption,"True","Video mode negotiation failed.");
+   agreed("allowTearing",settings.AllowTearing,"False","Presentation mode negotiation failed.");
+   agreed("clientCursor",settings.ClientCursor,"False","Cursor mode negotiation failed; update the receiver.");
+   agreed("rioReceive",settings.RioReceive,"False","Receive transport negotiation failed; update the receiver.");
+   agreed("chroma444",chroma444,"True","Colour mode negotiation failed; update the receiver.");
    if(budget<50||budget>2500)throw new IOException("带宽预算必须在 50–2500 Mbps 范围内。");
    // The selected rate targets the transport/renderer. Physical panel refresh
    // is reported separately and must not silently reduce the sender cadence.
@@ -246,18 +253,14 @@ class HostLink:IDisposable {
    File.Delete(Path.Combine(Paths.Runtime,"sender-live.json"));
    // The quality floor relies on the strips that partial frames resend for a still picture.
    sender.Start("--capture-display "+Engine.Q(display.Display)+" --send-host "+Ip+" --send-bind-host "+((System.Net.IPEndPoint)tcp.Client.LocalEndPoint).Address.ToString()+" --port 55165 --width "+w+" --height "+h+
-    " --target-fps "+fps+" --capture-fps "+EffectiveFps+" --constant-frame-rate"+(settings.CaptureBackpressure?" --capture-backpressure":"")+" --link-budget-mbps "+LinkBudgetMbps+" --measure-seconds 0 --max-frame-bytes "+bytes+
+    " --target-fps "+fps+" --capture-fps "+EffectiveFps+" --constant-frame-rate"+(settings.CaptureBackpressure?" --capture-backpressure":"")+" --link-budget-mbps "+LinkBudgetMbps+" --max-frame-bytes "+bytes+
     " --packet-bytes "+(settings.PacketProtection?settings.ProtectionPacketBytes:32768)+" --send-pacing-mbps "+(settings.SendPacingMbps<0?(settings.RioSend||settings.UdpSegmentation?0:LinkBudgetMbps):Math.Min(settings.SendPacingMbps,LinkBudgetMbps))+" --send-window "+settings.SendWindow+" --send-buffer-bytes "+settings.SendBufferBytes+(settings.RioSend?" --send-rio":" --send-iocp")+(settings.ConnectedUdp?" --send-connected":"")+(settings.PipelinedSend?" --send-pipelined":"")+(settings.SkipImmediateSend?" --send-skip-immediate":"")+(settings.PartialFrames&&partialSupported?" --partial-frames":"")+(settings.CaptureOnUpdate?" --capture-on-update":"")+(settings.ClientCursor?" --client-cursor":"")+(chroma444?" --chroma444":settings.PartialFrames&&partialSupported?" --quality-floor 53":"")+(settings.UdpSegmentation?" --udp-segmented":"")+(settings.PacketProtection?" --fec --send-interleaved":"")+(settings.VideoEncryption?"":" --unencrypted-video")+" --secret-file "+Engine.Q(secretFile));
    Thread.Sleep(700);sender.Ensure();
-   StartPointerMatch(started,w,h);
+   StartPointerMatch(w,h);
    Bitrate.Reset();
    VideoRequested=true;
    settings.Width=w;settings.Height=h;settings.Fps=fps;settings.BudgetMbps=budget;settings.Save("host");
-   appliedEncryption=settings.VideoEncryption;appliedProtection=settings.PacketProtection;appliedSegmentation=settings.UdpSegmentation;appliedTearing=settings.AllowTearing;appliedClientCursor=settings.ClientCursor;appliedChroma444=settings.Chroma444;
-   appliedProtectionBytes=settings.ProtectionPacketBytes;
-   appliedPacing=settings.SendPacingMbps;
-   appliedBackpressure=settings.CaptureBackpressure;
-   appliedPipeline=settings.PipelinedSend;appliedSkipImmediate=settings.SkipImmediateSend;appliedPartialFrames=settings.PartialFrames;appliedCaptureOnUpdate=settings.CaptureOnUpdate;appliedRio=settings.RioSend;appliedConnected=settings.ConnectedUdp;appliedSendWindow=settings.SendWindow;appliedSendBuffer=settings.SendBufferBytes;appliedRioReceive=settings.RioReceive;appliedReceiveCpu=settings.ReceiveCpu;
+   applied=wanted;
    Paths.Atomic(Path.Combine(Paths.Runtime,"host-session.json"),Json.Write(new{connection=ConnectionId,peer=PeerId,ip=Ip,display=display.Display,width=w,height=h,encryptedVideo=settings.VideoEncryption,requestedFps=fps,chroma444=chroma444,virtualHz=VirtualHz,panelHz=PanelHz}));
    Say(w+" × "+h+" · 目标 "+fps+" FPS · 虚拟屏 "+VirtualHz+" Hz · 副机 "+PanelHz+" Hz");
   }catch{try{StopVideo();}catch{}throw;}
@@ -277,8 +280,8 @@ class HostLink:IDisposable {
   Paths.Log("host","Adaptive bitrate "+before.ToString("0.00")+" -> "+Bitrate.Scale.ToString("0.00")+", incomplete frames "+(Bitrate.LastLoss*100).ToString("0.0")+"%");
  }
  // Same pointer speed in physical terms on both screens; see PointerSpeedMatch.
- void StartPointerMatch(Dictionary<string,object> started,int w,int h){
-  StopPointerMatch();if(!settings.MatchPointerSpeed||display==null)return;
+ void StartPointerMatch(int w,int h){
+  StopPointerMatch();if(!settings.MatchPointerSpeed||display==null||started==null)return;
   int hostMm=PanelSize.WidthMm(PanelSize.PrimaryDevice()),hostPixels=ScreenInfo.Width();
   int panelMm=Json.I(started,"panelWidthMm"),panelWidth=Json.I(started,"panelWidth"),panelHeight=Json.I(started,"panelHeight");
   double factor=PointerSpeedMatch.Factor(hostMm,hostPixels,panelMm,panelWidth,panelHeight,w,h);
@@ -311,11 +314,13 @@ class HostLink:IDisposable {
  // The primary monitor's rate when the virtual display supports it and it can carry fps.
  static int VirtualRefresh(int fps){
   int primary=ScreenInfo.Hz();
-  return primary>=fps&&(primary==60||primary==120||primary==165||primary==240)?primary:fps;
+  return primary>=fps&&Array.IndexOf(VideoSecret.FrameRates,primary)>=0?primary:fps;
  }
  public void RecoverVideo(){
   // Apply preserves the TLS session and display lease. Preserve intent across
   // a failed recovery too, so the watchdog can spend its remaining retries.
+  // The settings are unchanged, and the sender may still run when the receiver failed.
+  applied="";
   try{Apply(settings.Width,settings.Height,settings.Fps,settings.BudgetMbps);}
   finally{VideoRequested=true;}
  }

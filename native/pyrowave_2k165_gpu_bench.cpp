@@ -34,6 +34,7 @@
 #include "frame_datagram_schedule.h"
 #include "datagram_slot_pool.h"
 #include "stream_scheduling.h"
+#include "json_text.h"
 
 namespace {
 VideoCrypto videoCrypto;
@@ -51,8 +52,9 @@ uint64_t UtcMs()
 	return (value.QuadPart - 116444736000000000ULL) / 10000ULL;
 }
 // The host scales the frame budget from receiver loss reports without a
-// restart: one "budget-scale <0.25..1>" line per change on stdin.
+// restart: one "budget-scale <0.25..1>" line per change on stdin. "quit" ends the stream.
 std::atomic<double> runtimeBudgetScale{1.0};
+std::atomic<bool> quitRequested{false};
 void ReadHostCommands()
 {
 	HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
@@ -63,6 +65,7 @@ void ReadHostCommands()
 			if(buffer[i]!='\n'){if(line.size()<128)line.push_back(buffer[i]);continue;}
 			double scale=0;
 			if(std::sscanf(line.c_str(),"budget-scale %lf",&scale)==1&&scale>=0.25&&scale<=1.0)runtimeBudgetScale.store(scale);
+			else if(line.compare(0,4,"quit")==0)quitRequested.store(true);
 			line.clear();
 		}
 	}
@@ -70,8 +73,6 @@ void ReadHostCommands()
 int Width = 2560;
 int Height = 1440;
 constexpr int DefaultFps = 165;
-constexpr int WarmupSeconds = 3;
-constexpr int MeasureSeconds = 20;
 constexpr size_t DefaultMaxFrameBytes = 180 * 1024;
 constexpr size_t PacketBytes = 1380;
 constexpr size_t MaxDatagramBytes = 1472; // IPv4 UDP payload within a 1500-byte LAN MTU.
@@ -406,33 +407,6 @@ double percentile(std::vector<double> values, double p)
 	return values[std::min(index, values.size() - 1)];
 }
 
-void update_patch(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
-				  std::vector<uint8_t> &patch, int x, uint64_t frame)
-{
-	constexpr int patchWidth = 192;
-	constexpr int patchHeight = 240;
-	for (int y = 0; y < patchHeight; ++y)
-	{
-		for (int px = 0; px < patchWidth; ++px)
-		{
-			const size_t offset = (size_t(y) * patchWidth + px) * 4;
-			const bool border = px < 8 || y < 8 || px >= patchWidth - 8 || y >= patchHeight - 8;
-			const bool checker = ((px / 24) ^ (y / 24) ^ int(frame / 16)) & 1;
-			patch[offset + 0] = border ? 0 : (checker ? 32 : 240);
-			patch[offset + 1] = border ? 255 : (checker ? 240 : 32);
-			patch[offset + 2] = border ? 255 : 48;
-			patch[offset + 3] = 255;
-		}
-	}
-	D3D11_BOX box = {};
-	box.left = UINT(x);
-	box.top = 600;
-	box.front = 0;
-	box.right = UINT(x + patchWidth);
-	box.bottom = 600 + patchHeight;
-	box.back = 1;
-	context->UpdateSubresource(texture, 0, &box, patch.data(), patchWidth * 4, 0);
-}
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -443,7 +417,6 @@ int wmain(int argc, wchar_t **argv)
 	std::wstring captureDisplay;
 	std::wstring sendHost;
 	unsigned short sendPort = 55165;
-	int measureSeconds = MeasureSeconds;
 	int Fps = DefaultFps;
 	int CaptureFps = DefaultFps;
  int captureOverride = 0;double linkBudgetMbps=0;bool legacyCapturePacing=false,constantFrameRate=false;
@@ -471,8 +444,6 @@ int wmain(int argc, wchar_t **argv)
  bool encodePipeline=true;
  bool captureOnUpdate=false;
  bool clientCursor=false;
-	bool captureRequested = false;
-	bool sendRequested = false;
  bool traceStages=false;
 #ifdef SIDEWAVE_TEST_STAGE_TRACE_DEFAULT
  traceStages=true;
@@ -480,8 +451,8 @@ int wmain(int argc, wchar_t **argv)
 	std::wstring secretFile;
 	for (int i = 1; i < argc; ++i)
 	{
-		if (std::wstring(argv[i]) == L"--capture-display" && i + 1 < argc) { captureRequested = true; captureDisplay = argv[++i]; }
-		else if (std::wstring(argv[i]) == L"--send-host" && i + 1 < argc) { sendRequested = true; sendHost = argv[++i]; }
+		if (std::wstring(argv[i]) == L"--capture-display" && i + 1 < argc) captureDisplay = argv[++i];
+		else if (std::wstring(argv[i]) == L"--send-host" && i + 1 < argc) sendHost = argv[++i];
 		else if (std::wstring(argv[i]) == L"--width" && i+1<argc) Width=_wtoi(argv[++i]);
 		else if (std::wstring(argv[i]) == L"--height" && i+1<argc) Height=_wtoi(argv[++i]);
 		else if (std::wstring(argv[i]) == L"--unencrypted-video") encryptedVideo=false;
@@ -505,11 +476,6 @@ int wmain(int argc, wchar_t **argv)
   else if (std::wstring(argv[i]) == L"--capture-backpressure")captureBackpressure=true;
   else if (std::wstring(argv[i]) == L"--send-pipelined")sendPipelined=true;
   else if (std::wstring(argv[i]) == L"--send-skip-immediate")sendSkipImmediate=true;
-  else if (std::wstring(argv[i]) == L"--measure-seconds" && i + 1 < argc)
-		{
-			const int requested = _wtoi(argv[++i]);
-			measureSeconds = requested == 0 ? 0 : std::max(1, std::min(3600, requested));
-		}
 		else if (std::wstring(argv[i]) == L"--max-frame-bytes" && i + 1 < argc) maxFrameBytes = size_t(std::max(65536, std::min(4*1048576, _wtoi(argv[++i]))));
 		else if (std::wstring(argv[i]) == L"--packet-bytes" && i + 1 < argc) packetBoundary = size_t(std::max(1380, std::min(32768, _wtoi(argv[++i]))));
 		else if (std::wstring(argv[i]) == L"--chroma444") chroma444 = true;
@@ -536,41 +502,34 @@ int wmain(int argc, wchar_t **argv)
  // Development comparison build; never enabled in portable release packaging.
  sendRio=true;sendIocp=false;udpSegmented=false;sendConnected=false;
 #endif
-	if(Width<640||Width>3840||Height<480||Height>2160||Width%2||Height%2||secretFile.empty()||!captureRequested||!sendRequested)return 1;
+	if(Width<640||Width>3840||Height<480||Height>2160||Width%2||Height%2||secretFile.empty()||captureDisplay.empty()||sendHost.empty())return 1;
 	try{videoCrypto.SetEncrypted(encryptedVideo);videoCrypto.Load(secretFile.c_str());}catch(const std::exception&e){fprintf(stderr,"%s\n",e.what());return 1;}
 	sendContiguous=!sendRio;
-	if ((captureRequested || sendRequested) && (captureDisplay.empty() || sendHost.empty()))
-	{
-		std::fprintf(stderr, "desktop capture and UDP send must both be configured; refusing to run the synthetic benchmark\n");
-		return 1;
-	}
 	CaptureFps = captureOverride>0?std::min(Fps,captureOverride):Fps;
 	SOCKET udp = INVALID_SOCKET;
 	sockaddr_in remote = {};
-	if (!sendHost.empty())
-	{
-		WSADATA wsa = {}; if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
-		if(sendRio&&(sendIocp||udpSegmented)){std::fprintf(stderr,"RIO must be tested independently of IOCP/segmentation\n");return 1;}
-		if(sendContiguous&&sendRio){std::fprintf(stderr,"contiguous slots must be tested independently of RIO/segmentation\n");return 1;}
-		if(sendConnected&&sendRio){std::fprintf(stderr,"connected sends must be tested independently of RIO/segmentation\n");return 1;}
-		udp = sendRio?WSASocketW(AF_INET,SOCK_DGRAM,IPPROTO_UDP,nullptr,0,WSA_FLAG_REGISTERED_IO):socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-		remote.sin_family = AF_INET; remote.sin_port = htons(sendPort);
-		if (udp == INVALID_SOCKET || InetPtonW(AF_INET, sendHost.c_str(), &remote.sin_addr) != 1) { std::fprintf(stderr, "bad UDP destination\n"); return 1; }
-  if(!sendBindHost.empty()){
-   sockaddr_in local{};local.sin_family=AF_INET;
-   if(InetPtonW(AF_INET,sendBindHost.c_str(),&local.sin_addr)!=1||bind(udp,reinterpret_cast<sockaddr*>(&local),sizeof(local))){std::fprintf(stderr,"UDP source bind failed: %d\n",WSAGetLastError());return 1;}
-  }
-		if(sendConnected&&connect(udp,reinterpret_cast<sockaddr*>(&remote),sizeof(remote))!=0){std::fprintf(stderr,"UDP connect failed: %d\n",WSAGetLastError());return 1;}
-		if(udpSegmented && WSASetUdpSendMessageSize(udp,DWORD(WireDatagramBytes()))!=0){std::fprintf(stderr,"UDP segmentation unavailable: %d\n",WSAGetLastError());return 1;}
-		if(sendBufferBytes>=0 && setsockopt(udp,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<const char*>(&sendBufferBytes),sizeof(sendBufferBytes))!=0){std::fprintf(stderr,"UDP send buffer unavailable: %d\n",WSAGetLastError());return 1;}
-		int optionBytes=sizeof(sendBufferBytes);getsockopt(udp,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<char*>(&sendBufferBytes),&optionBytes);
-		std::fprintf(stderr,"UDP send buffer: %d bytes; segmentation: %s; window: %llu\n",sendBufferBytes,udpSegmented?"enabled":"disabled",(unsigned long long)sendWindow);
-	}
+	WSADATA wsa = {}; if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+	if(sendRio&&(sendIocp||udpSegmented)){std::fprintf(stderr,"RIO must be tested independently of IOCP/segmentation\n");return 1;}
+	if(sendContiguous&&sendRio){std::fprintf(stderr,"contiguous slots must be tested independently of RIO/segmentation\n");return 1;}
+	if(sendConnected&&sendRio){std::fprintf(stderr,"connected sends must be tested independently of RIO/segmentation\n");return 1;}
+	udp = sendRio?WSASocketW(AF_INET,SOCK_DGRAM,IPPROTO_UDP,nullptr,0,WSA_FLAG_REGISTERED_IO):socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	remote.sin_family = AF_INET; remote.sin_port = htons(sendPort);
+	if (udp == INVALID_SOCKET || InetPtonW(AF_INET, sendHost.c_str(), &remote.sin_addr) != 1) { std::fprintf(stderr, "bad UDP destination\n"); return 1; }
+ if(!sendBindHost.empty()){
+  sockaddr_in local{};local.sin_family=AF_INET;
+  if(InetPtonW(AF_INET,sendBindHost.c_str(),&local.sin_addr)!=1||bind(udp,reinterpret_cast<sockaddr*>(&local),sizeof(local))){std::fprintf(stderr,"UDP source bind failed: %d\n",WSAGetLastError());return 1;}
+ }
+	if(sendConnected&&connect(udp,reinterpret_cast<sockaddr*>(&remote),sizeof(remote))!=0){std::fprintf(stderr,"UDP connect failed: %d\n",WSAGetLastError());return 1;}
+	if(udpSegmented && WSASetUdpSendMessageSize(udp,DWORD(WireDatagramBytes()))!=0){std::fprintf(stderr,"UDP segmentation unavailable: %d\n",WSAGetLastError());return 1;}
+	if(sendBufferBytes>=0 && setsockopt(udp,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<const char*>(&sendBufferBytes),sizeof(sendBufferBytes))!=0){std::fprintf(stderr,"UDP send buffer unavailable: %d\n",WSAGetLastError());return 1;}
+	int optionBytes=sizeof(sendBufferBytes);getsockopt(udp,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<char*>(&sendBufferBytes),&optionBytes);
+	std::fprintf(stderr,"UDP send buffer: %d bytes; segmentation: %s; window: %llu\n",sendBufferBytes,udpSegmented?"enabled":"disabled",(unsigned long long)sendWindow);
 
 	ComPtr<IDXGIFactory1> factory;
 	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
 		return 2;
 	ComPtr<IDXGIAdapter1> adapter;
+	ComPtr<IDXGIOutput1> captureOutput;
 	DXGI_ADAPTER_DESC1 adapterDesc = {};
 	for(UINT index=0;;++index)
 	{
@@ -582,7 +541,7 @@ int wmain(int argc, wchar_t **argv)
 			ComPtr<IDXGIOutput> output;
 			if(candidate->EnumOutputs(o,&output)==DXGI_ERROR_NOT_FOUND)break;
 			DXGI_OUTPUT_DESC od{};
-			if(SUCCEEDED(output->GetDesc(&od))&&captureDisplay==od.DeviceName){adapter=candidate;adapterDesc=desc;break;}
+			if(SUCCEEDED(output->GetDesc(&od))&&captureDisplay==od.DeviceName&&SUCCEEDED(output.As(&captureOutput))){adapter=candidate;adapterDesc=desc;break;}
 		}
 		if(adapter)break;
 	}
@@ -590,31 +549,6 @@ int wmain(int argc, wchar_t **argv)
 	{
 		std::fprintf(stderr, "The selected desktop output has no DXGI capture adapter\n");
 		return 3;
-	}
-
-	ComPtr<IDXGIOutput1> captureOutput;
-	std::wstring captureDisplayText = L"synthetic_texture";
-	if (!captureDisplay.empty())
-	{
-		for (UINT outputIndex = 0; ; ++outputIndex)
-		{
-			ComPtr<IDXGIOutput> candidate;
-			if (adapter->EnumOutputs(outputIndex, &candidate) == DXGI_ERROR_NOT_FOUND)
-				break;
-			DXGI_OUTPUT_DESC outputDesc = {};
-			if (SUCCEEDED(candidate->GetDesc(&outputDesc)) && captureDisplay == outputDesc.DeviceName)
-			{
-				if (FAILED(candidate.As(&captureOutput)))
-					return 3;
-				captureDisplayText = outputDesc.DeviceName;
-				break;
-			}
-		}
-		if (!captureOutput)
-		{
-			std::fwprintf(stderr, L"DXGI output %ls is not attached to the selected capture adapter\n", captureDisplay.c_str());
-			return 3;
-		}
 	}
 
 	ComPtr<ID3D11Device> d3dDevice;
@@ -630,26 +564,24 @@ int wmain(int argc, wchar_t **argv)
 		return 4;
 	}
 	ComPtr<IDXGIOutputDuplication> duplication;
-	if (captureOutput)
-	{
-		if (FAILED(captureOutput->DuplicateOutput(d3dDevice.Get(), &duplication)))
-		{
-			std::fwprintf(stderr, L"Desktop Duplication could not open %ls\n", captureDisplay.c_str());
-			return 4;
-		}
-		DXGI_OUTDUPL_DESC dupDesc = {};
-		duplication->GetDesc(&dupDesc);
-		if (dupDesc.ModeDesc.Width != Width || dupDesc.ModeDesc.Height != Height ||
-		    dupDesc.ModeDesc.RefreshRate.Denominator == 0 ||
-		    dupDesc.ModeDesc.RefreshRate.Numerator == 0)
-		{
-			std::fprintf(stderr, "Capture output does not match the selected mode\n");
-			return 4;
-		}
-		captureRefreshHz = double(dupDesc.ModeDesc.RefreshRate.Numerator) / dupDesc.ModeDesc.RefreshRate.Denominator;
-		if(!constantFrameRate)CaptureFps = std::max(1,std::min(CaptureFps,int(std::round(captureRefreshHz))));
-		std::fprintf(stderr, "Desktop capture mode: %dx%d at %.3f Hz; requested ceiling: %d FPS\n", Width, Height, captureRefreshHz, Fps);
-	}
+ // E_ACCESSDENIED means Windows shows its secure desktop (UAC prompt, lock screen).
+ auto openCapture=[&]()->HRESULT{
+  ComPtr<IDXGIOutputDuplication> opened;const HRESULT result=captureOutput->DuplicateOutput(d3dDevice.Get(),&opened);
+  if(FAILED(result))return result;
+  DXGI_OUTDUPL_DESC desc{};opened->GetDesc(&desc);const DXGI_RATIONAL hz=desc.ModeDesc.RefreshRate;
+  if(int(desc.ModeDesc.Width)!=Width||int(desc.ModeDesc.Height)!=Height||!hz.Denominator||!hz.Numerator)return DXGI_ERROR_MODE_CHANGE_IN_PROGRESS;
+  captureRefreshHz=double(hz.Numerator)/hz.Denominator;duplication=opened;return S_OK;
+ };
+ HRESULT opened=openCapture();
+ if(opened==E_ACCESSDENIED)std::fprintf(stderr,"Desktop capture waits for the secure desktop to close\n");
+ while(opened==E_ACCESSDENIED&&!quitRequested.load()){Sleep(50);opened=openCapture();}
+ if(FAILED(opened))
+ {
+  std::fwprintf(stderr,L"Desktop Duplication could not open %ls at %dx%d: 0x%08lx\n",captureDisplay.c_str(),Width,Height,(unsigned long)opened);
+  return 4;
+ }
+ if(!constantFrameRate)CaptureFps=std::max(1,std::min(CaptureFps,int(std::round(captureRefreshHz))));
+ std::fprintf(stderr,"Desktop capture mode: %dx%d at %.3f Hz; requested ceiling: %d FPS\n",Width,Height,captureRefreshHz,Fps);
 
 	pyrowave_device device = nullptr;
 	if (!check(pyrowave_create_device_by_compat(0, 0, nullptr, nullptr,
@@ -672,7 +604,7 @@ int wmain(int argc, wchar_t **argv)
  // sends sealed position/shape datagrams that bypass the frame pipeline.
  using CursorSeal=size_t(*)(const void*,size_t,const void*,size_t,unsigned char*);
  std::unique_ptr<RemoteCursorSender<CursorSeal>> remoteCursor;
- if(clientCursor&&duplication&&udp!=INVALID_SOCKET){
+ if(clientCursor){
   DXGI_OUTPUT_DESC od{};captureOutput->GetDesc(&od);
   SOCKET cursorSocket=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
   sockaddr_in local{};local.sin_family=AF_INET;
@@ -760,7 +692,6 @@ int wmain(int argc, wchar_t **argv)
  // Partial frames: changed regions are encoded 1:1 from the captured texture
  // with crop_rect by a cached encoder per size class. Anything that fits no
  // class, lacks damage metadata or follows a sender-queue drop is a full frame.
- if(partialFrames&&!duplication){std::fprintf(stderr,"--partial-frames requires desktop capture\n");return 1;}
  // An encoder holds one frame until its bitstream has been read back, so a
  // size gets a second instance when the next frame of that size is submitted
  // while the previous one is still on the GPU (see the encode pipeline below).
@@ -852,30 +783,13 @@ int wmain(int argc, wchar_t **argv)
  // Why a full frame was sent: no damage metadata, periodic refresh, sender drop, or damage too large.
  uint64_t fullUnknown=0,fullPeriodic=0,fullDropped=0,fullLarge=0,damageWithoutMetadata=0;std::vector<double> liveDamageArea;
 
-	std::vector<uint8_t> initial(size_t(Width) * Height * 4);
-	const uint8_t bars[8][3] = {{24,24,24},{24,24,235},{24,235,24},{24,235,235},{235,24,24},{235,24,235},{235,235,24},{235,235,235}};
-	for (int y = 0; y < Height; ++y)
-	{
-		for (int x = 0; x < Width; ++x)
-		{
-			const int bar = std::min(7, x * 8 / Width);
-			const int shade = ((y / 240) & 1) ? 0 : -16;
-			const size_t offset = (size_t(y) * Width + x) * 4;
-			initial[offset + 0] = uint8_t(std::max(0, std::min(255, int(bars[bar][0]) + shade)));
-			initial[offset + 1] = uint8_t(std::max(0, std::min(255, int(bars[bar][1]) + shade)));
-			initial[offset + 2] = uint8_t(std::max(0, std::min(255, int(bars[bar][2]) + shade)));
-			initial[offset + 3] = 255;
-		}
-	}
-	d3dContext->UpdateSubresource(texture.Get(), 0, nullptr, initial.data(), Width * 4, 0);
-	std::vector<uint8_t> patch(192 * 240 * 4);
 	std::vector<uint8_t> bitstream(maxFrameBytes + 65536);
 	std::vector<pyrowave_packet> packets(maxFrameBytes / PacketBytes + 2048);
  wchar_t traceRuntime[32768]{};DWORD traceLength=GetEnvironmentVariableW(L"SIDEWAVE_RUNTIME",traceRuntime,32768);
  StageTraceWriter stageTrace(traceStages&&traceLength&&traceLength<32768?std::wstring(traceRuntime)+L"\\sender-stages.jsonl":L"");
 	std::unique_ptr<DatagramSender> networkSender;
 	if(sendPacingMbps>0&&(udpSegmented||sendRio)){std::fprintf(stderr,"Datagram pacing requires the normal IOCP transport\n");return 1;}
-	if (udp != INVALID_SOCKET) networkSender.reset(new DatagramSender(udp, remote, bitstream.size(), packets.size(),sendWindow,udpSegmented,sendIocp,sendRio,fec,sendInterleaved,sendPacingMbps,sendContiguous,sendConnected,sendPipelined,sendSkipImmediate,&stageTrace));
+	networkSender.reset(new DatagramSender(udp, remote, bitstream.size(), packets.size(),sendWindow,udpSegmented,sendIocp,sendRio,fec,sendInterleaved,sendPacingMbps,sendContiguous,sendConnected,sendPipelined,sendSkipImmediate,&stageTrace));
 	pyrowave_rate_control rate = { maxFrameBytes };
  // A frame is displayed only after its last datagram arrives, so the time it
  // spends on the wire is latency. Bound it by 10 ms at low frame rates:
@@ -900,14 +814,7 @@ int wmain(int argc, wchar_t **argv)
  const double wireBytesPerFrame=linkBudgetMbps>0?linkBudgetMbps*1000000.0/8.0/CaptureFps:0;
  double lastEstimatedWireMbps=0;
 	uint64_t timeline = 0;
-	std::vector<double> captureMs, encodeMs, packetizeMs, totalMs;
 	const auto start = Clock::now();
-	const auto measureStart = start + std::chrono::seconds(measureSeconds > 0 ? WarmupSeconds : 0);
-	const auto end = measureSeconds > 0 ? start + std::chrono::seconds(WarmupSeconds + measureSeconds) : Clock::time_point::max();
-	uint64_t packetBytes = 0;
-	uint64_t udpBytes = 0;
-	uint64_t measuredFrames = 0;
-	uint64_t captureTimeouts = 0;
 	uint64_t liveCaptureFrames = 0, liveCaptureTimeouts = 0, liveUdpFrames = 0, liveUdpBytes = 0;
  uint64_t totalEncodedFrames=0,totalEncodedBytes=0;
  std::vector<double> liveEncodedBytes;
@@ -928,10 +835,10 @@ int wmain(int argc, wchar_t **argv)
 		const double interval = std::chrono::duration<double>(now - liveReportStart).count();
 		if (interval < 0.95)
 			return;
-		if(networkSender){liveUdpFrames=networkSender->sentFrames.exchange(0);liveUdpBytes=networkSender->sentBytes.exchange(0);networkSender->Samples(liveSendMs,liveFrameToUdpMs,liveSubmitMs,liveCallMs,liveSlotMs,livePrepareMs);}
-  if(networkSender)networkSender->QueueSamples(livePublishIntervals,liveOverwriteAges);
+		liveUdpFrames=networkSender->sentFrames.exchange(0);liveUdpBytes=networkSender->sentBytes.exchange(0);networkSender->Samples(liveSendMs,liveFrameToUdpMs,liveSubmitMs,liveCallMs,liveSlotMs,livePrepareMs);
+  networkSender->QueueSamples(livePublishIntervals,liveOverwriteAges);
   sendMedianMs=percentile(liveSendMs,0.5);
-  if(sendDeadlineControl&&networkSender){
+  if(sendDeadlineControl){
    // Adapt frame quality, never the selected FPS, to keep the bounded mailbox
    // from overwriting. Samples carry the real frame size, so receiver-loss
    // scaling cannot make this control grow the budget back.
@@ -939,72 +846,32 @@ int wmain(int argc, wchar_t **argv)
    sendBudget.Observe(liveLoadSamples,rate.maximum_bitstream_size);sendDeadlineBudget=sendBudget.Budget();
    rate.maximum_bitstream_size=std::min(size_t(rate.maximum_bitstream_size),sendDeadlineBudget);
   }
-		char json[8192];
-		int length = std::snprintf(json, sizeof(json),
-			"{\"pid\":%lu,\"elapsed_s\":%.3f,\"interval_s\":%.3f,\"capture_fps\":%.3f,\"capture_timeouts_per_s\":%.3f,\"udp_send_fps\":%.3f,\"udp_mbps\":%.3f,\"capture_p95_ms\":%.3f,\"encode_p50_ms\":%.3f,\"encode_p95_ms\":%.3f,\"frame_to_udp_p95_ms\":%.3f,\"max_frame_bytes\":%llu,\"packet_boundary\":%llu,\"packetize_p95_ms\":%.3f,\"udp_send_p95_ms\":%.3f,\"source_age_p95_ms\":%.3f,\"send_window\":%llu,\"network_queue_dropped_frames\":%llu,\"send_buffer_bytes\":%d,\"udp_segmented\":%s}\n",
+		JsonText<8192> json;
+		json.Add("\"pid\":%lu,\"elapsed_s\":%.3f,\"interval_s\":%.3f,\"capture_fps\":%.3f,\"capture_timeouts_per_s\":%.3f,\"udp_send_fps\":%.3f,\"udp_mbps\":%.3f,\"capture_p95_ms\":%.3f,\"encode_p50_ms\":%.3f,\"encode_p95_ms\":%.3f,\"frame_to_udp_p95_ms\":%.3f,\"max_frame_bytes\":%llu,\"packet_boundary\":%llu,\"packetize_p95_ms\":%.3f,\"udp_send_p95_ms\":%.3f,\"source_age_p95_ms\":%.3f,\"send_window\":%llu,\"network_queue_dropped_frames\":%llu,\"send_buffer_bytes\":%d,\"udp_segmented\":%s",
 			GetCurrentProcessId(), std::chrono::duration<double>(now - start).count(), interval,
 			double(liveCaptureFrames) / interval, double(liveCaptureTimeouts) / interval,
 			double(liveUdpFrames) / interval, double(liveUdpBytes) * 8.0 / interval / 1000000.0,
 			percentile(liveCaptureMs, 0.95), percentile(liveEncodeMs, 0.50), percentile(liveEncodeMs, 0.95),
 			percentile(liveFrameToUdpMs, 0.95), (unsigned long long)maxFrameBytes,
 			(unsigned long long)packetBoundary, percentile(livePacketizeMs, 0.95), percentile(liveSendMs, 0.95), percentile(liveSourceAgeMs, 0.95),
-			(unsigned long long)sendWindow, (unsigned long long)(networkSender ? networkSender->droppedFrames.load() : 0),sendBufferBytes,udpSegmented?"true":"false");
-		if(length>1 && length<int(sizeof(json))){
-			length-=2;
-			length+=std::snprintf(json+length,sizeof(json)-length,",\"send_transport\":\"%s\",\"encrypted_video\":%s,\"fec\":%s,\"send_contiguous\":%s,\"send_connected\":%s,\"target_fps\":%d,\"capture_refresh_hz\":%.3f,\"capture_limit_fps\":%d,\"capture_rate_limited\":%s}\n",sendRio?"rio":sendIocp?"iocp":"events",encryptedVideo?"true":"false",fec?"true":"false",sendContiguous?"true":"false",sendConnected?"true":"false",Fps,captureRefreshHz,CaptureFps,duplication?"true":"false");
-		}
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"gpu_readback_p95_ms\":%.3f,\"cpu_packetize_p95_ms\":%.3f,\"capture_pacing_wait_p95_ms\":%.3f,\"source_accumulated_frames\":%llu,\"requested_frame_bytes\":%llu,\"effective_frame_bytes\":%llu,\"link_budget_mbps\":%.3f,\"estimated_wire_mbps\":%.3f,\"capture_pacing_mode\":\"%s\"}\n",percentile(liveGpuReadbackMs,0.95),percentile(liveCpuPacketizeMs,0.95),percentile(livePacingWaitMs,0.95),(unsigned long long)liveAccumulatedSourceFrames,(unsigned long long)maxFrameBytes,(unsigned long long)rate.maximum_bitstream_size,linkBudgetMbps,lastEstimatedWireMbps,legacyCapturePacing?"fixed_phase":"bounded_catch_up");
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"send_deadline_control\":%s,\"send_deadline_budget_bytes\":%llu,\"udp_send_p50_ms\":%.3f}\n",sendDeadlineControl?"true":"false",(unsigned long long)sendDeadlineBudget,sendMedianMs);
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"frame_rate_policy\":\"%s\",\"capture_on_update\":%s,\"repeated_capture_fps\":%.3f,\"capture_timestamp_kind\":\"%s\"}\n",constantFrameRate?"constant":"desktop_updates",captureOnUpdate?"true":"false",double(liveRepeatedFrames)/interval,"desktop_update");
-  }
-		if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"encoded_frames_total\":%llu,\"encoded_bytes_total\":%llu,\"udp_sent_frames_total\":%llu,\"udp_sent_bytes_total\":%llu,\"encoded_frame_bytes_p50\":%.0f,\"encoded_frame_bytes_p95\":%.0f,\"encoded_frame_bytes_max\":%.0f,\"sampled_utc_ms\":%llu,\"fec_interleaved\":%s,\"send_pacing_mbps\":%.3f,\"capture_backpressure\":%s,\"capture_backpressure_frames_total\":%llu,\"capture_backpressure_wait_p95_ms\":%.3f,\"process_priority_class\":%lu,\"send_iocp_pipelined\":%s,\"udp_submit_p95_ms\":%.3f,\"udp_submit_max_ms\":%.3f,\"udp_completion_max_ms\":%.3f,\"udp_call_max_ms\":%.3f,\"udp_slot_wait_max_ms\":%.3f,\"udp_prepare_gap_max_ms\":%.3f,\"udp_slot_reuse_bypasses_total\":%llu,\"udp_skip_immediate_enabled\":%s,\"udp_immediate_sends_total\":%llu,\"udp_pending_sends_total\":%llu}\n",(unsigned long long)totalEncodedFrames,(unsigned long long)totalEncodedBytes,(unsigned long long)(networkSender?networkSender->totalSentFrames.load():0),(unsigned long long)(networkSender?networkSender->totalBytes.load():0),percentile(liveEncodedBytes,0.50),percentile(liveEncodedBytes,0.95),percentile(liveEncodedBytes,1.0),(unsigned long long)UtcMs(),fec&&sendInterleaved?"true":"false",sendPacingMbps,captureBackpressure?"true":"false",(unsigned long long)totalBackpressureFrames,percentile(liveBackpressureMs,0.95),GetPriorityClass(GetCurrentProcess()),sendPipelined&&sendIocp&&sendContiguous&&!udpSegmented&&!sendRio?"true":"false",percentile(liveSubmitMs,0.95),percentile(liveSubmitMs,1.0),percentile(liveSendMs,1.0),percentile(liveCallMs,1.0),percentile(liveSlotMs,1.0),percentile(livePrepareMs,1.0),(unsigned long long)(networkSender?networkSender->slotReuseBypasses.load():0),networkSender&&networkSender->immediateCompletionEnabled.load()?"true":"false",(unsigned long long)(networkSender?networkSender->immediateSends.load():0),(unsigned long long)(networkSender?networkSender->pendingSends.load():0));
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"publish_interval_min_ms\":%.3f,\"publish_interval_p95_ms\":%.3f,\"publish_interval_max_ms\":%.3f,\"overwrite_pending_age_p50_ms\":%.3f,\"overwrite_pending_age_max_ms\":%.3f}\n",livePublishIntervals.empty()?0:*std::min_element(livePublishIntervals.begin(),livePublishIntervals.end()),percentile(livePublishIntervals,0.95),percentile(livePublishIntervals,1.0),percentile(liveOverwriteAges,0.50),percentile(liveOverwriteAges,1.0));
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"udp_buffer_pressure_retries_total\":%llu}\n",(unsigned long long)(networkSender?networkSender->bufferPressureRetries.load():0));
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"budget_scale\":%.3f}\n",runtimeBudgetScale.load(std::memory_order_relaxed));
-  }
-  if(length>1&&length<int(sizeof(json))){
+			(unsigned long long)sendWindow, (unsigned long long)networkSender->droppedFrames.load(),sendBufferBytes,udpSegmented?"true":"false");
+		json.Add("\"send_transport\":\"%s\",\"encrypted_video\":%s,\"fec\":%s,\"send_contiguous\":%s,\"send_connected\":%s,\"target_fps\":%d,\"capture_refresh_hz\":%.3f,\"capture_limit_fps\":%d,\"capture_rate_limited\":%s",sendRio?"rio":sendIocp?"iocp":"events",encryptedVideo?"true":"false",fec?"true":"false",sendContiguous?"true":"false",sendConnected?"true":"false",Fps,captureRefreshHz,CaptureFps,"true");
+		json.Add("\"gpu_readback_p95_ms\":%.3f,\"cpu_packetize_p95_ms\":%.3f,\"capture_pacing_wait_p95_ms\":%.3f,\"source_accumulated_frames\":%llu,\"requested_frame_bytes\":%llu,\"effective_frame_bytes\":%llu,\"link_budget_mbps\":%.3f,\"estimated_wire_mbps\":%.3f,\"capture_pacing_mode\":\"%s\"",percentile(liveGpuReadbackMs,0.95),percentile(liveCpuPacketizeMs,0.95),percentile(livePacingWaitMs,0.95),(unsigned long long)liveAccumulatedSourceFrames,(unsigned long long)maxFrameBytes,(unsigned long long)rate.maximum_bitstream_size,linkBudgetMbps,lastEstimatedWireMbps,legacyCapturePacing?"fixed_phase":"bounded_catch_up");
+		json.Add("\"send_deadline_control\":%s,\"send_deadline_budget_bytes\":%llu,\"udp_send_p50_ms\":%.3f",sendDeadlineControl?"true":"false",(unsigned long long)sendDeadlineBudget,sendMedianMs);
+		json.Add("\"frame_rate_policy\":\"%s\",\"capture_on_update\":%s,\"repeated_capture_fps\":%.3f,\"capture_timestamp_kind\":\"%s\"",constantFrameRate?"constant":"desktop_updates",captureOnUpdate?"true":"false",double(liveRepeatedFrames)/interval,"desktop_update");
+		json.Add("\"encoded_frames_total\":%llu,\"encoded_bytes_total\":%llu,\"udp_sent_frames_total\":%llu,\"udp_sent_bytes_total\":%llu,\"encoded_frame_bytes_p50\":%.0f,\"encoded_frame_bytes_p95\":%.0f,\"encoded_frame_bytes_max\":%.0f,\"sampled_utc_ms\":%llu,\"fec_interleaved\":%s,\"send_pacing_mbps\":%.3f,\"capture_backpressure\":%s,\"capture_backpressure_frames_total\":%llu,\"capture_backpressure_wait_p95_ms\":%.3f,\"process_priority_class\":%lu,\"send_iocp_pipelined\":%s,\"udp_submit_p95_ms\":%.3f,\"udp_submit_max_ms\":%.3f,\"udp_completion_max_ms\":%.3f,\"udp_call_max_ms\":%.3f,\"udp_slot_wait_max_ms\":%.3f,\"udp_prepare_gap_max_ms\":%.3f,\"udp_slot_reuse_bypasses_total\":%llu,\"udp_skip_immediate_enabled\":%s,\"udp_immediate_sends_total\":%llu,\"udp_pending_sends_total\":%llu",(unsigned long long)totalEncodedFrames,(unsigned long long)totalEncodedBytes,(unsigned long long)networkSender->totalSentFrames.load(),(unsigned long long)networkSender->totalBytes.load(),percentile(liveEncodedBytes,0.50),percentile(liveEncodedBytes,0.95),percentile(liveEncodedBytes,1.0),(unsigned long long)UtcMs(),fec&&sendInterleaved?"true":"false",sendPacingMbps,captureBackpressure?"true":"false",(unsigned long long)totalBackpressureFrames,percentile(liveBackpressureMs,0.95),GetPriorityClass(GetCurrentProcess()),sendPipelined&&sendIocp&&sendContiguous&&!udpSegmented&&!sendRio?"true":"false",percentile(liveSubmitMs,0.95),percentile(liveSubmitMs,1.0),percentile(liveSendMs,1.0),percentile(liveCallMs,1.0),percentile(liveSlotMs,1.0),percentile(livePrepareMs,1.0),(unsigned long long)networkSender->slotReuseBypasses.load(),networkSender->immediateCompletionEnabled.load()?"true":"false",(unsigned long long)networkSender->immediateSends.load(),(unsigned long long)networkSender->pendingSends.load());
+		json.Add("\"publish_interval_min_ms\":%.3f,\"publish_interval_p95_ms\":%.3f,\"publish_interval_max_ms\":%.3f,\"overwrite_pending_age_p50_ms\":%.3f,\"overwrite_pending_age_max_ms\":%.3f",livePublishIntervals.empty()?0:*std::min_element(livePublishIntervals.begin(),livePublishIntervals.end()),percentile(livePublishIntervals,0.95),percentile(livePublishIntervals,1.0),percentile(liveOverwriteAges,0.50),percentile(liveOverwriteAges,1.0));
+		json.Add("\"udp_buffer_pressure_retries_total\":%llu",(unsigned long long)networkSender->bufferPressureRetries.load());
+		json.Add("\"budget_scale\":%.3f",runtimeBudgetScale.load(std::memory_order_relaxed));
    double areaMean=0;for(double a:livePartialArea)areaMean+=a;if(!livePartialArea.empty())areaMean/=double(livePartialArea.size());
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"partial_frames_enabled\":%s,\"partial_frames_total\":%llu,\"full_frames_total\":%llu,\"partial_frames_live\":%llu,\"partial_area_ratio_mean\":%.4f,\"partial_encoders\":%llu,\"rejected_encoder_frames_total\":%llu}\n",partialFrames?"true":"false",(unsigned long long)totalPartialFrames,(unsigned long long)totalFullFrames,(unsigned long long)livePartialArea.size(),areaMean,(unsigned long long)partialEncoders.size(),(unsigned long long)rejectedFrames);
-  }
-  if(length>1&&length<int(sizeof(json))){
+		json.Add("\"partial_frames_enabled\":%s,\"partial_frames_total\":%llu,\"full_frames_total\":%llu,\"partial_frames_live\":%llu,\"partial_area_ratio_mean\":%.4f,\"partial_encoders\":%llu,\"rejected_encoder_frames_total\":%llu",partialFrames?"true":"false",(unsigned long long)totalPartialFrames,(unsigned long long)totalFullFrames,(unsigned long long)livePartialArea.size(),areaMean,(unsigned long long)partialEncoders.size(),(unsigned long long)rejectedFrames);
    double damageMean=0,damageMax=0;for(double a:liveDamageArea){damageMean+=a;damageMax=std::max(damageMax,a);}if(!liveDamageArea.empty())damageMean/=double(liveDamageArea.size());
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"full_reason_unknown_total\":%llu,\"full_reason_periodic_total\":%llu,\"full_reason_dropped_total\":%llu,\"full_reason_large_total\":%llu,\"damage_without_metadata_total\":%llu,\"damage_area_ratio_mean\":%.4f,\"damage_area_ratio_max\":%.4f,\"damage_samples_live\":%llu}\n",(unsigned long long)fullUnknown,(unsigned long long)fullPeriodic,(unsigned long long)fullDropped,(unsigned long long)fullLarge,(unsigned long long)damageWithoutMetadata,damageMean,damageMax,(unsigned long long)liveDamageArea.size());
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"client_cursor\":%s,\"cursor_positions_sent_total\":%llu,\"cursor_shapes_sent_total\":%llu,\"cursor_send_errors_total\":%llu,\"cursor_shape_queries\":%u,\"cursor_last_shape_hr\":%u,\"cursor_last_shape_size\":%u}\n",remoteCursor?"true":"false",(unsigned long long)(remoteCursor?remoteCursor->Positions():0),(unsigned long long)(remoteCursor?remoteCursor->Shapes():0),(unsigned long long)(remoteCursor?remoteCursor->Errors():0),remoteCursor?remoteCursor->shapeQueries.load():0u,remoteCursor?remoteCursor->lastShapeResult.load():0u,remoteCursor?remoteCursor->lastShapeSize.load():0u);
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"keepalive_reused_total\":%llu,\"pointer_only_updates_total\":%llu,\"repair_frames_total\":%llu,\"detail_strips_total\":%llu}\n",(unsigned long long)keepAliveReused,(unsigned long long)pointerOnlyUpdates,(unsigned long long)repairFrames,(unsigned long long)detailStripFrames);
-  }
-  if(length>1&&length<int(sizeof(json))){
-   length-=2;
-   length+=std::snprintf(json+length,sizeof(json)-length,",\"encode_pipeline\":%s,\"encode_pipeline_wait_p95_ms\":%.3f,\"encode_pipeline_overlaps_total\":%llu,\"full_encoders\":%llu}\n",encodePipeline?"true":"false",percentile(livePipelineWaitMs,0.95),(unsigned long long)pipelineOverlaps,(unsigned long long)fullEncoders.size());
-  }
+		json.Add("\"full_reason_unknown_total\":%llu,\"full_reason_periodic_total\":%llu,\"full_reason_dropped_total\":%llu,\"full_reason_large_total\":%llu,\"damage_without_metadata_total\":%llu,\"damage_area_ratio_mean\":%.4f,\"damage_area_ratio_max\":%.4f,\"damage_samples_live\":%llu",(unsigned long long)fullUnknown,(unsigned long long)fullPeriodic,(unsigned long long)fullDropped,(unsigned long long)fullLarge,(unsigned long long)damageWithoutMetadata,damageMean,damageMax,(unsigned long long)liveDamageArea.size());
+		json.Add("\"client_cursor\":%s,\"cursor_positions_sent_total\":%llu,\"cursor_shapes_sent_total\":%llu,\"cursor_send_errors_total\":%llu,\"cursor_shape_queries\":%u,\"cursor_last_shape_hr\":%u,\"cursor_last_shape_size\":%u",remoteCursor?"true":"false",(unsigned long long)(remoteCursor?remoteCursor->Positions():0),(unsigned long long)(remoteCursor?remoteCursor->Shapes():0),(unsigned long long)(remoteCursor?remoteCursor->Errors():0),remoteCursor?remoteCursor->shapeQueries.load():0u,remoteCursor?remoteCursor->lastShapeResult.load():0u,remoteCursor?remoteCursor->lastShapeSize.load():0u);
+		json.Add("\"keepalive_reused_total\":%llu,\"pointer_only_updates_total\":%llu,\"repair_frames_total\":%llu,\"detail_strips_total\":%llu",(unsigned long long)keepAliveReused,(unsigned long long)pointerOnlyUpdates,(unsigned long long)repairFrames,(unsigned long long)detailStripFrames);
+		json.Add("\"encode_pipeline\":%s,\"encode_pipeline_wait_p95_ms\":%.3f,\"encode_pipeline_overlaps_total\":%llu,\"full_encoders\":%llu",encodePipeline?"true":"false",percentile(livePipelineWaitMs,0.95),(unsigned long long)pipelineOverlaps,(unsigned long long)fullEncoders.size());
   livePartialArea.clear();liveDamageArea.clear();livePipelineWaitMs.clear();
-		if(length>0&&length<int(sizeof(json)))liveStatsWriter.Publish(json,size_t(length));
+		{const char*text=json.Finish();liveStatsWriter.Publish(text,json.FinishedLength());}
   liveEncodedBytes.clear();
 		liveCaptureFrames = liveCaptureTimeouts = liveUdpFrames = liveUdpBytes = 0;liveRepeatedFrames=0;
 		liveCaptureMs.clear(); liveEncodeMs.clear(); liveFrameToUdpMs.clear();
@@ -1021,8 +888,8 @@ int wmain(int argc, wchar_t **argv)
  // thread while capture continues. Frames are published in submission order;
  // at most two are in flight, each on its own encoder instance. The results
  // return to the capture thread, which still owns the rate control.
- struct EncodeJob{EncoderSlot*slot=nullptr;bool partial=false,keepAlive=false,reuse=false,publish=false,measured=false;VkRect2D crop{};uint64_t generation=0;uint32_t id=0;uint64_t utc=0;Clock::time_point frameStart,sourceStart;SenderStageTimes stages;double budgetScale=1.0;};
- struct EncodeResult{bool partial=false,usable=true,reuse=false,measured=false;uint64_t frameBytes=0,wireBytes=0;double budgetScale=1.0,readbackMs=0,packetizeMs=0,cpuPacketizeMs=0,frameMs=0,sourceMs=0;};
+ struct EncodeJob{EncoderSlot*slot=nullptr;bool partial=false,keepAlive=false,reuse=false;VkRect2D crop{};uint64_t generation=0;uint32_t id=0;uint64_t utc=0;Clock::time_point sourceStart;SenderStageTimes stages;double budgetScale=1.0;};
+ struct EncodeResult{bool partial=false,usable=true,reuse=false;uint64_t frameBytes=0,wireBytes=0;double budgetScale=1.0,readbackMs=0,packetizeMs=0,cpuPacketizeMs=0;};
  std::mutex pipelineMutex;std::condition_variable pipelineWork,pipelineDone;
  std::deque<EncodeJob> pipelineJobs;std::vector<EncodeResult> pipelineResults;size_t pipelineInFlight=0;bool pipelineStopping=false;int pipelineError=0;
  auto runPipeline=[&]{
@@ -1032,7 +899,7 @@ int wmain(int argc, wchar_t **argv)
    {std::unique_lock<std::mutex> lock(pipelineMutex);pipelineWork.wait(lock,[&]{return pipelineStopping||!pipelineJobs.empty();});
     if(pipelineJobs.empty())return;
     job=pipelineJobs.front();pipelineJobs.pop_front();}
-   EncodeResult result;result.partial=job.partial;result.reuse=job.reuse;result.measured=job.measured;result.budgetScale=job.budgetScale;
+   EncodeResult result;result.partial=job.partial;result.reuse=job.reuse;result.budgetScale=job.budgetScale;
    size_t packetCount=0;int failure=0;
    if(job.reuse){
     // The snapshot has not changed since this keep-alive was encoded; the
@@ -1098,13 +965,10 @@ int wmain(int argc, wchar_t **argv)
     result.wireBytes+=((udpSegmented||sendRio)?fragments*FragmentPayloadBytes:packets[i].size)+fragments*(sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38);
     if(fec)result.wireBytes+=FragmentPayloadBytes+sizeof(DatagramHeader)+(encryptedVideo?32:16)+28+38;
    }
-   if(job.publish&&result.usable&&packetCount){
+   if(result.usable&&packetCount){
     if(packetCount>UINT16_MAX){std::fprintf(stderr,"packet count overflow\n");failure=21;}
     else networkSender->Publish(bitstream,packets,packetCount,job.id,job.utc,job.sourceStart,job.stages,job.partial?PartialDatagramMagic:FullDatagramMagic);
    }
-   const auto finished=Clock::now();
-   result.frameMs=std::chrono::duration<double,std::milli>(finished-job.frameStart).count();
-   result.sourceMs=std::chrono::duration<double,std::milli>(finished-job.sourceStart).count();
    {std::lock_guard<std::mutex> lock(pipelineMutex);
     if(failure&&!pipelineError)pipelineError=failure;
     if(job.slot)job.slot->busy.store(false);
@@ -1130,8 +994,6 @@ int wmain(int argc, wchar_t **argv)
     else if(unscaledWireBytes<wireBytesPerFrame*0.98&&rate.maximum_bitstream_size<std::min(maxFrameBytes,sendDeadlineBudget))
      rate.maximum_bitstream_size=std::min(std::min(maxFrameBytes,sendDeadlineBudget),rate.maximum_bitstream_size+std::max<size_t>(256,rate.maximum_bitstream_size/200))&~size_t(3);
    }
-   if(!networkSender)liveFrameToUdpMs.push_back(r.frameMs);
-   if(r.measured){packetizeMs.push_back(r.packetizeMs);totalMs.push_back(r.sourceMs);packetBytes+=r.frameBytes;++measuredFrames;}
   }
   finishedFrames.clear();
  };
@@ -1143,48 +1005,60 @@ int wmain(int argc, wchar_t **argv)
   ~PipelineThread(){Stop();}
  } pipelineThread(pipelineMutex,pipelineWork,pipelineStopping);
  pipelineThread.thread=std::thread(runPipeline);
-	const uint64_t totalFrames = measureSeconds > 0 ? uint64_t(Fps) * uint64_t(WarmupSeconds + measureSeconds) : UINT64_MAX;
 	// DWM may compose this virtual output at another monitor's refresh rate.
 	// Lower profiles must limit real capture/encode work, not just set a mode.
 	// A fixed phase and a high-resolution wait keep timer error from accumulating;
 	// Constant cadence refreshes the latest snapshot even without desktop damage.
 	// Freshness mailboxes still prevent overload from building a latency queue.
-	HANDLE captureTimer = nullptr;
-	const bool limitCapture = bool(duplication);
-	if (limitCapture)
-	{
-		captureTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-		if (!captureTimer) captureTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-		if (!captureTimer) { std::fprintf(stderr, "capture pacing timer unavailable: %lu\n", GetLastError()); return 23; }
-	}
+	HANDLE captureTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	if (!captureTimer) captureTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+	if (!captureTimer) { std::fprintf(stderr, "capture pacing timer unavailable: %lu\n", GetLastError()); return 23; }
 	const auto capturePeriod = std::chrono::nanoseconds(1000000000ll / CaptureFps);
 	auto nextCapture = Clock::now();
 	auto lastCaptureStart = Clock::time_point{};
-	for (uint64_t frame = 0; frame < totalFrames && (!duplication || Clock::now() < end); ++frame)
+	auto nextPointer = Clock::time_point{};
+ // Windows ends the capture whenever the desktop switches (UAC prompt, lock screen) or the mode
+ // changes. Reopen it here: a restart of this process takes seconds, and the few allowed restarts
+ // are used up while the PC stays locked. The secure desktop may stay open for any time; anything
+ // else has to clear up soon.
+ auto reopenCapture=[&]()->bool{
+  duplication.Reset();const auto lost=Clock::now();auto limit=lost+std::chrono::seconds(5);
+  std::fprintf(stderr,"Desktop capture interrupted; reopening\n");
+  while(!quitRequested.load()){
+   const HRESULT result=openCapture();
+   if(SUCCEEDED(result)){std::fprintf(stderr,"Desktop capture resumed after %.1f s\n",std::chrono::duration<double>(Clock::now()-lost).count());damageUnknown=true;nextCapture=Clock::now();return true;}
+   if(result==E_ACCESSDENIED)limit=Clock::now()+std::chrono::seconds(5);
+   else if(Clock::now()>=limit||result==DXGI_ERROR_DEVICE_REMOVED||result==DXGI_ERROR_DEVICE_HUNG||result==DXGI_ERROR_DEVICE_RESET||result==DXGI_ERROR_DRIVER_INTERNAL_ERROR){
+    std::fprintf(stderr,"Desktop capture could not be reopened: 0x%08lx\n",(unsigned long)result);return false;}
+   drainPipeline();writeLiveStats();Sleep(50);
+  }
+  return true;
+ };
+	for (uint64_t frame = 0; !quitRequested.load(); ++frame)
 	{
 		drainPipeline();
 		writeLiveStats();
-		if(networkSender&&networkSender->error.load()){std::fprintf(stderr,"UDP send failed: %d\n",networkSender->error.load());return 22;}
+		if(networkSender->error.load()){std::fprintf(stderr,"UDP send failed: %d\n",networkSender->error.load());return 22;}
   {int failed=0;{std::lock_guard<std::mutex> lock(pipelineMutex);failed=pipelineError;}if(failed)return failed;}
 		const auto pacingBegin=Clock::now();
   // Update-driven cadence: wait inside AcquireNextFrame until the deadline, so
   // a desktop update is captured immediately instead of at the next fixed
   // phase; the deadline still sends a repeated snapshot to keep the FPS.
-  const bool updateDriven=captureOnUpdate&&constantFrameRate&&haveDesktopFrame&&duplication;
+  const bool updateDriven=captureOnUpdate&&constantFrameRate&&haveDesktopFrame;
   // Pointer-only updates can arrive at the mouse polling rate; keep at least
   // 0.95 of the frame period between captures so the rate stays bounded.
   // A desktop that updates faster than the target (DWM may compose this
   // output at another monitor's rate) is then sent at most 5% above it; 0.8
   // allowed 25%, which overran the per-frame wire budget and dropped frames.
   const auto earliestCapture=lastCaptureStart+capturePeriod*19/20;
-  if (limitCapture && updateDriven && earliestCapture > Clock::now())
+  if (updateDriven && earliestCapture > Clock::now())
   {
    LARGE_INTEGER due{};
    due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(earliestCapture - Clock::now()).count() / 100);
    if (!SetWaitableTimer(captureTimer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(captureTimer, INFINITE) != WAIT_OBJECT_0)
    { std::fprintf(stderr, "capture spacing wait failed: %lu\n", GetLastError()); return 23; }
   }
-  if (limitCapture && !updateDriven && nextCapture > Clock::now())
+  if (!updateDriven && nextCapture > Clock::now())
 		{
 			LARGE_INTEGER due{};
 			due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(nextCapture - Clock::now()).count() / 100);
@@ -1192,127 +1066,127 @@ int wmain(int argc, wchar_t **argv)
 			{ std::fprintf(stderr, "capture pacing wait failed: %lu\n", GetLastError()); return 23; }
 		}
 		livePacingWaitMs.push_back(std::chrono::duration<double,std::milli>(Clock::now()-pacingBegin).count());
-  const auto capacityBegin=Clock::now();
-  if(captureBackpressure&&networkSender&&networkSender->WaitForCapacity(capturePeriod))++totalBackpressureFrames;
-  liveBackpressureMs.push_back(std::chrono::duration<double,std::milli>(Clock::now()-capacityBegin).count());
-  const auto frameStart = Clock::now();
   SenderStageTimes stages{};
-  if(stageTrace.Enabled())stages.pacingWait=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(frameStart-pacingBegin).count());
+  const auto capacityBegin=Clock::now();
+  if(captureBackpressure&&networkSender->WaitForCapacity(capturePeriod))++totalBackpressureFrames;
+  liveBackpressureMs.push_back(std::chrono::duration<double,std::milli>(Clock::now()-capacityBegin).count());
+  if(stageTrace.Enabled())stages.pacingWait=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-pacingBegin).count());
 		const auto captureStart = Clock::now();
 		auto copyStart = captureStart;
 		auto sourceStart = captureStart;
 		uint64_t captureUtcMs = UtcMs();
-		if (duplication)
+		DXGI_OUTDUPL_FRAME_INFO captureInfo = {};
+		ComPtr<IDXGIResource> desktopResource;
+		// Wake on the actual desktop update. Zero-timeout polling at a second
+		// 165 Hz phase can miss alternating frames after coarse timer wakeups.
+		UINT acquireTimeout=constantFrameRate?1:20;
+  // Round up: a repeat must never pre-empt an update due at the deadline.
+  if(updateDriven)acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
+		HRESULT acquireResult = duplication->AcquireNextFrame(acquireTimeout, &captureInfo, &desktopResource);
+  // With a client-drawn pointer a pointer-only update changes no pixel of
+  // the video. Consume it here and keep waiting: sent as a frame it would
+  // take a frame slot and hold the next desktop update back by the capture
+  // spacing below.
+  while(updateDriven&&remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&!captureInfo.AccumulatedFrames&&!captureInfo.TotalMetadataBufferSize){
+   remoteCursor->UpdateShape(duplication.Get(),captureInfo);desktopResource.Reset();duplication->ReleaseFrame();++pointerOnlyUpdates;
+   captureInfo={};
+   acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
+   acquireResult=duplication->AcquireNextFrame(acquireTimeout,&captureInfo,&desktopResource);
+  }
+		if (acquireResult == DXGI_ERROR_WAIT_TIMEOUT)
 		{
-			DXGI_OUTDUPL_FRAME_INFO captureInfo = {};
-			ComPtr<IDXGIResource> desktopResource;
-			// Wake on the actual desktop update. Zero-timeout polling at a second
-			// 165 Hz phase can miss alternating frames after coarse timer wakeups.
-			UINT acquireTimeout=constantFrameRate?1:20;
-   // Round up: a repeat must never pre-empt an update due at the deadline.
-   if(updateDriven)acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
-			HRESULT acquireResult = duplication->AcquireNextFrame(acquireTimeout, &captureInfo, &desktopResource);
-   // With a client-drawn pointer a pointer-only update changes no pixel of
-   // the video. Consume it here and keep waiting: sent as a frame it would
-   // take a frame slot and hold the next desktop update back by the capture
-   // spacing below.
-   while(updateDriven&&remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&!captureInfo.AccumulatedFrames&&!captureInfo.TotalMetadataBufferSize){
-    remoteCursor->UpdateShape(duplication.Get(),captureInfo);desktopResource.Reset();duplication->ReleaseFrame();++pointerOnlyUpdates;
-    captureInfo={};
-    acquireTimeout=UINT(std::max<int64_t>(0,(std::chrono::duration_cast<std::chrono::microseconds>(nextCapture-Clock::now()).count()+999)/1000));
-    acquireResult=duplication->AcquireNextFrame(acquireTimeout,&captureInfo,&desktopResource);
-   }
-			if (acquireResult == DXGI_ERROR_WAIT_TIMEOUT)
-			{
-				++captureTimeouts;
-				++liveCaptureTimeouts;
-    if(!constantFrameRate||!haveDesktopFrame){if(constantFrameRate)nextCapture=Clock::now()+capturePeriod;continue;}
-			}
-			if (FAILED(acquireResult) && acquireResult!=DXGI_ERROR_WAIT_TIMEOUT)
-			{
-				std::fprintf(stderr, "Desktop Duplication AcquireNextFrame failed: 0x%08lx\n", (unsigned long)acquireResult);
-				return 20;
-			}
-			copyStart = Clock::now();
-   // Only a real capture starts the spacing interval. A repeated snapshot
-   // must not: the update that follows it would wait up to 0.8 periods.
-   if(SUCCEEDED(acquireResult))lastCaptureStart=copyStart;
-   if(stageTrace.Enabled()){stages.t0=StageUtcUs();stages.acquireWait=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(copyStart-captureStart).count());stages.accumulated=captureInfo.AccumulatedFrames;}
-			if (limitCapture)
-			{
-				if(legacyCapturePacing){do { nextCapture += capturePeriod; } while (nextCapture <= copyStart);}
-    // Phase follows the update. The extra margin lets the next update of a
-    // continuously refreshing desktop arrive first instead of being preceded
-    // by a redundant repeat; static desktops return to the exact cadence.
-    else if(updateDriven&&SUCCEEDED(acquireResult))nextCapture=copyStart+capturePeriod+std::chrono::milliseconds(2);
-    else{
-     // Retain at most one deadline of catch-up credit. Do not skip an
-     // additional whole interval solely because capture/encode woke late.
-     nextCapture+=capturePeriod;
-     if(copyStart-nextCapture>capturePeriod)nextCapture=copyStart;
-    }
-    if(SUCCEEDED(acquireResult))liveAccumulatedSourceFrames+=std::max<UINT>(1,captureInfo.AccumulatedFrames);
-			}
-			// Timestamp the actual source desktop update, before capture/encode.
-			// LastPresentTime uses the local QPC clock, not the laptop UTC clock.
-   // Preserve the actual source update time in repeated frames. System
-   // display feedback counts latency once per distinct displayed source.
-			LARGE_INTEGER sourceUpdated{};
-			// A client-drawn pointer is not in the video, so pointer moves are not source updates.
-			sourceUpdated.QuadPart=remoteCursor?captureInfo.LastPresentTime.QuadPart:std::max(captureInfo.LastPresentTime.QuadPart,captureInfo.LastMouseUpdateTime.QuadPart);
-			if (sourceUpdated.QuadPart > 0)
-			{
-				LARGE_INTEGER qpcNow{}, qpcFrequency{};
-				QueryPerformanceCounter(&qpcNow); QueryPerformanceFrequency(&qpcFrequency);
-				const double ageMs = std::max(0.0, double(qpcNow.QuadPart - sourceUpdated.QuadPart) * 1000.0 / qpcFrequency.QuadPart);
-    captureUtcMs = UtcMs() - uint64_t(ageMs);sourceStart = Clock::now() - std::chrono::nanoseconds(int64_t(ageMs * 1000000.0));
-				liveSourceAgeMs.push_back(ageMs);
-    // Space from when this capture was due, not from when this thread got
-    // to it: the update itself, or the earliest allowed time if it arrived
-    // before that. A late wake-up (encode or GPU readback of the previous
-    // frame) would otherwise push the next update of a desktop refreshing
-    // exactly at the target rate behind the spacing, frame after frame.
-    if(SUCCEEDED(acquireResult)&&updateDriven)lastCaptureStart=std::min(copyStart,std::max(earliestCapture,sourceStart));
-    if(stageTrace.Enabled())stages.source=StageUtcUs()-uint64_t(ageMs*1000.0);
-			}
-   if(remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&haveDesktopFrame){captureUtcMs=lastDesktopUtcMs;sourceStart=lastDesktopSourceStart;}
-   if(SUCCEEDED(acquireResult)){
-			ComPtr<ID3D11Texture2D> desktopTexture;
-			if (FAILED(desktopResource.As(&desktopTexture)))
-				return 20;
-			d3dContext->CopyResource(texture.Get(), desktopTexture.Get());++snapshotGeneration;
-			if(remoteCursor)remoteCursor->UpdateShape(duplication.Get(),captureInfo);
-			else desktopPointer.Draw(d3dDevice.Get(),d3dContext.Get(),duplication.Get(),texture.Get(),captureInfo,Width,Height);
-   if(partialFrames){
-    // Move and dirty rectangles must be read before ReleaseFrame.
-    if(captureInfo.TotalMetadataBufferSize){
-     damageMetadata.resize(captureInfo.TotalMetadataBufferSize);UINT used=0;
-     if(SUCCEEDED(duplication->GetFrameMoveRects(UINT(damageMetadata.size()),reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(damageMetadata.data()),&used))){
-      const auto*moves=reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(damageMetadata.data());
-      for(UINT i=0;i<used/sizeof(DXGI_OUTDUPL_MOVE_RECT);++i){
-       const RECT&d=moves[i].DestinationRect;unite(frameDamage,frameDamageValid,d);
-       const RECT s{moves[i].SourcePoint.x,moves[i].SourcePoint.y,moves[i].SourcePoint.x+(d.right-d.left),moves[i].SourcePoint.y+(d.bottom-d.top)};unite(frameDamage,frameDamageValid,s);
-      }
-     }else damageUnknown=true;
-     used=0;
-     if(SUCCEEDED(duplication->GetFrameDirtyRects(UINT(damageMetadata.size()),reinterpret_cast<RECT*>(damageMetadata.data()),&used))){
-      const auto*dirty=reinterpret_cast<const RECT*>(damageMetadata.data());
-      for(UINT i=0;i<used/sizeof(RECT);++i)unite(frameDamage,frameDamageValid,dirty[i]);
-     }else damageUnknown=true;
-    }else if(captureInfo.LastPresentTime.QuadPart){damageUnknown=true;++damageWithoutMetadata;}
-    // The pointer is composed by us, so its old and new boxes are damage too.
-    RECT pointer{};const bool pointerValid=!remoteCursor&&desktopPointer.Bounds(Width,Height,pointer);
-    if(pointerValid!=lastPointerValid||captureInfo.PointerShapeBufferSize||(pointerValid&&!EqualRect(&pointer,&lastPointer))){
-     if(lastPointerValid)unite(frameDamage,frameDamageValid,lastPointer);
-     if(pointerValid)unite(frameDamage,frameDamageValid,pointer);
-    }
-    lastPointer=pointer;lastPointerValid=pointerValid;
-   }
-			duplication->ReleaseFrame();haveDesktopFrame=true;lastDesktopUtcMs=captureUtcMs;lastDesktopSourceStart=sourceStart;
-   }else{++liveRepeatedFrames;captureUtcMs=lastDesktopUtcMs;sourceStart=lastDesktopSourceStart;}
+			++liveCaptureTimeouts;
+   if(!constantFrameRate||!haveDesktopFrame){if(constantFrameRate)nextCapture=Clock::now()+capturePeriod;continue;}
 		}
-		else
-			update_patch(d3dContext.Get(), texture.Get(), patch, int(uint64_t(frame) * 19 % (Width - 192)), uint64_t(frame));
+		if (acquireResult == DXGI_ERROR_ACCESS_LOST)
+		{
+			if(!reopenCapture())return 20;
+			continue;
+		}
+		if (FAILED(acquireResult) && acquireResult!=DXGI_ERROR_WAIT_TIMEOUT)
+		{
+			std::fprintf(stderr, "Desktop Duplication AcquireNextFrame failed: 0x%08lx\n", (unsigned long)acquireResult);
+			return 20;
+		}
+		copyStart = Clock::now();
+  // Only a real capture starts the spacing interval. A repeated snapshot
+  // must not: the update that follows it would wait up to 0.8 periods.
+  if(SUCCEEDED(acquireResult))lastCaptureStart=copyStart;
+  if(stageTrace.Enabled()){stages.t0=StageUtcUs();stages.acquireWait=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(copyStart-captureStart).count());stages.accumulated=captureInfo.AccumulatedFrames;}
+		if(legacyCapturePacing){do { nextCapture += capturePeriod; } while (nextCapture <= copyStart);}
+  // Phase follows the update. The extra margin lets the next update of a
+  // continuously refreshing desktop arrive first instead of being preceded
+  // by a redundant repeat; static desktops return to the exact cadence.
+  else if(updateDriven&&SUCCEEDED(acquireResult))nextCapture=copyStart+capturePeriod+std::chrono::milliseconds(2);
+  else{
+   // Retain at most one deadline of catch-up credit. Do not skip an
+   // additional whole interval solely because capture/encode woke late.
+   nextCapture+=capturePeriod;
+   if(copyStart-nextCapture>capturePeriod)nextCapture=copyStart;
+  }
+  if(SUCCEEDED(acquireResult))liveAccumulatedSourceFrames+=std::max<UINT>(1,captureInfo.AccumulatedFrames);
+		// Timestamp the actual source desktop update, before capture/encode.
+		// LastPresentTime uses the local QPC clock, not the laptop UTC clock.
+  // Preserve the actual source update time in repeated frames. System
+  // display feedback counts latency once per distinct displayed source.
+		LARGE_INTEGER sourceUpdated{};
+		// A client-drawn pointer is not in the video, so pointer moves are not source updates.
+		sourceUpdated.QuadPart=remoteCursor?captureInfo.LastPresentTime.QuadPart:std::max(captureInfo.LastPresentTime.QuadPart,captureInfo.LastMouseUpdateTime.QuadPart);
+		if (sourceUpdated.QuadPart > 0)
+		{
+			LARGE_INTEGER qpcNow{}, qpcFrequency{};
+			QueryPerformanceCounter(&qpcNow); QueryPerformanceFrequency(&qpcFrequency);
+			const double ageMs = std::max(0.0, double(qpcNow.QuadPart - sourceUpdated.QuadPart) * 1000.0 / qpcFrequency.QuadPart);
+   captureUtcMs = UtcMs() - uint64_t(ageMs);sourceStart = Clock::now() - std::chrono::nanoseconds(int64_t(ageMs * 1000000.0));
+			liveSourceAgeMs.push_back(ageMs);
+   // Space from when this capture was due, not from when this thread got
+   // to it: the update itself, or the earliest allowed time if it arrived
+   // before that. A late wake-up (encode or GPU readback of the previous
+   // frame) would otherwise push the next update of a desktop refreshing
+   // exactly at the target rate behind the spacing, frame after frame.
+   if(SUCCEEDED(acquireResult)&&updateDriven)lastCaptureStart=std::min(copyStart,std::max(earliestCapture,sourceStart));
+   if(stageTrace.Enabled())stages.source=StageUtcUs()-uint64_t(ageMs*1000.0);
+		}
+  if(remoteCursor&&SUCCEEDED(acquireResult)&&!captureInfo.LastPresentTime.QuadPart&&haveDesktopFrame){captureUtcMs=lastDesktopUtcMs;sourceStart=lastDesktopSourceStart;}
+  if(SUCCEEDED(acquireResult)){
+		ComPtr<ID3D11Texture2D> desktopTexture;
+		if (FAILED(desktopResource.As(&desktopTexture)))
+			return 20;
+		d3dContext->CopyResource(texture.Get(), desktopTexture.Get());++snapshotGeneration;
+		if(remoteCursor)remoteCursor->UpdateShape(duplication.Get(),captureInfo);
+		else if(copyStart>=nextPointer)try{desktopPointer.Draw(d3dDevice.Get(),d3dContext.Get(),duplication.Get(),texture.Get(),captureInfo,Width,Height);}
+		catch(const std::exception&e){
+			// A frame without its pointer is better than no picture; read the shape again shortly.
+			if(nextPointer==Clock::time_point{})std::fprintf(stderr,"%s\n",e.what());
+			desktopPointer.Reset();nextPointer=copyStart+std::chrono::seconds(1);damageUnknown=true;
+		}
+  if(partialFrames){
+   // Move and dirty rectangles must be read before ReleaseFrame.
+   if(captureInfo.TotalMetadataBufferSize){
+    damageMetadata.resize(captureInfo.TotalMetadataBufferSize);UINT used=0;
+    if(SUCCEEDED(duplication->GetFrameMoveRects(UINT(damageMetadata.size()),reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(damageMetadata.data()),&used))){
+     const auto*moves=reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(damageMetadata.data());
+     for(UINT i=0;i<used/sizeof(DXGI_OUTDUPL_MOVE_RECT);++i){
+      const RECT&d=moves[i].DestinationRect;unite(frameDamage,frameDamageValid,d);
+      const RECT s{moves[i].SourcePoint.x,moves[i].SourcePoint.y,moves[i].SourcePoint.x+(d.right-d.left),moves[i].SourcePoint.y+(d.bottom-d.top)};unite(frameDamage,frameDamageValid,s);
+     }
+    }else damageUnknown=true;
+    used=0;
+    if(SUCCEEDED(duplication->GetFrameDirtyRects(UINT(damageMetadata.size()),reinterpret_cast<RECT*>(damageMetadata.data()),&used))){
+     const auto*dirty=reinterpret_cast<const RECT*>(damageMetadata.data());
+     for(UINT i=0;i<used/sizeof(RECT);++i)unite(frameDamage,frameDamageValid,dirty[i]);
+    }else damageUnknown=true;
+   }else if(captureInfo.LastPresentTime.QuadPart){damageUnknown=true;++damageWithoutMetadata;}
+   // The pointer is composed by us, so its old and new boxes are damage too.
+   RECT pointer{};const bool pointerValid=!remoteCursor&&desktopPointer.Bounds(Width,Height,pointer);
+   if(pointerValid!=lastPointerValid||captureInfo.PointerShapeBufferSize||(pointerValid&&!EqualRect(&pointer,&lastPointer))){
+    if(lastPointerValid)unite(frameDamage,frameDamageValid,lastPointer);
+    if(pointerValid)unite(frameDamage,frameDamageValid,pointer);
+   }
+   lastPointer=pointer;lastPointerValid=pointerValid;
+  }
+		duplication->ReleaseFrame();haveDesktopFrame=true;lastDesktopUtcMs=captureUtcMs;lastDesktopSourceStart=sourceStart;
+  }else{++liveRepeatedFrames;captureUtcMs=lastDesktopUtcMs;sourceStart=lastDesktopSourceStart;}
 		acquire.sync.value = ++timeline;
 		d3dContext4->Signal(fence.Get(), timeline);
 		const auto captureEnd = Clock::now();
@@ -1335,7 +1209,7 @@ int wmain(int argc, wchar_t **argv)
   VkRect2D crop{};bool partialFrame=false,keepAlive=false,detailFrame=false;
   if(partialFrames){
    RECT lostRegion{};bool lostRegionValid=false,dropNeedsFull=false;
-   if(networkSender)networkSender->TakeReplaced(replacedFrames);else replacedFrames.clear();
+   networkSender->TakeReplaced(replacedFrames);
    if(replacedFrames.size()>=DatagramSender::MaxReplacedFrames)dropNeedsFull=true;
    const bool fullLeft=std::find(replacedFrames.begin(),replacedFrames.end(),uint32_t(lastFullFrame))==replacedFrames.end();
    for(const uint32_t id:replacedFrames){
@@ -1462,51 +1336,25 @@ int wmain(int argc, wchar_t **argv)
   }
   {
    EncodeJob job;job.slot=frameSlot;job.partial=partialFrame;job.keepAlive=keepAlive;job.reuse=reuseKeepAlive;job.crop=crop;job.generation=snapshotGeneration;
-   job.publish=udp != INVALID_SOCKET && frameStart >= measureStart && frameStart < end;
-   job.measured=measureSeconds > 0 && frameStart >= measureStart && frameStart < end;
-   job.id=uint32_t(frame);job.utc=captureUtcMs;job.frameStart=frameStart;job.sourceStart=sourceStart;job.stages=stages;job.budgetScale=budgetScale;
-   if(job.publish)sentRegions[frame%64]={frame,!partialFrame,{LONG(crop.offset.x),LONG(crop.offset.y),LONG(crop.offset.x+crop.extent.width),LONG(crop.offset.y+crop.extent.height)}};
-   if(job.measured)
-   {
-    captureMs.push_back(std::chrono::duration<double, std::milli>(captureEnd - copyStart).count());
-    encodeMs.push_back(std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count());
-   }
+   job.id=uint32_t(frame);job.utc=captureUtcMs;job.sourceStart=sourceStart;job.stages=stages;job.budgetScale=budgetScale;
+   sentRegions[frame%64]={frame,!partialFrame,{LONG(crop.offset.x),LONG(crop.offset.y),LONG(crop.offset.x+crop.extent.width),LONG(crop.offset.y+crop.extent.height)}};
    {std::lock_guard<std::mutex> lock(pipelineMutex);pipelineJobs.push_back(job);++pipelineInFlight;}
    pipelineWork.notify_one();
   }
   if(!encodePipeline){waitPipeline(0);drainPipeline();}
-		const auto target = start + std::chrono::nanoseconds((int64_t(frame) + 1) * 1000000000ll / Fps);
-		if (!duplication && target > Clock::now())
-			std::this_thread::sleep_until(target);
 	}
 	waitPipeline(0);drainPipeline();pipelineThread.Stop();
 	writeLiveStats();
-	if (captureTimer) CloseHandle(captureTimer);
-	if(networkSender){networkSender->Stop();udpBytes=networkSender->totalBytes.load();}
-	const double elapsed = std::chrono::duration<double>(Clock::now() - measureStart).count();
-	std::wstring jsonCaptureDisplayText;
-	for (wchar_t ch : captureDisplayText)
-	{
-		if (ch == L'\\' || ch == L'"')
-			jsonCaptureDisplayText.push_back(L'\\');
-		jsonCaptureDisplayText.push_back(ch);
-	}
-	std::printf("{\"codec\":\"PyroWave\",\"gpu_shared_texture\":true,\"source\":\"%ls\",\"adapter_vendor\":%u,\"width\":%d,\"height\":%d,\"target_fps\":%d,\"warmup_s\":%d,\"measure_s\":%d,\"max_frame_bytes\":%llu,\"measured_frames\":%llu,\"capture_timeouts\":%llu,\"elapsed_s\":%.3f,\"fps\":%.3f,\"packet_bytes\":%llu,\"udp_bytes\":%llu,\"mean_bitrate_mbps\":%.3f,\"capture_p95_ms\":%.3f,\"encode_p50_ms\":%.3f,\"encode_p95_ms\":%.3f,\"packetize_p95_ms\":%.3f,\"encode_to_packets_p50_ms\":%.3f,\"encode_to_packets_p95_ms\":%.3f,\"frame_to_udp_p95_ms\":%.3f}\n",
-	            jsonCaptureDisplayText.c_str(), adapterDesc.VendorId, Width, Height, Fps, WarmupSeconds, measureSeconds, (unsigned long long)maxFrameBytes,
-	            (unsigned long long)measuredFrames, (unsigned long long)captureTimeouts, elapsed, measuredFrames / elapsed,
-	            (unsigned long long)packetBytes, (unsigned long long)udpBytes,
-	            double(packetBytes) * 8.0 / elapsed / 1000000.0,
-	            percentile(captureMs, 0.95), percentile(encodeMs, 0.50), percentile(encodeMs, 0.95),
-	            percentile(packetizeMs, 0.95), percentile(totalMs, 0.50), percentile(totalMs, 0.95), percentile(totalMs, 0.95));
+	CloseHandle(captureTimer);
+	networkSender->Stop();
 
 	for(auto&e:partialEncoders)pyrowave_encoder_destroy(e.encoder);
 	for(auto&e:fullEncoders)pyrowave_encoder_destroy(e.encoder);
 	pyrowave_sync_object_destroy(sync);
 	pyrowave_image_destroy(image);
 	pyrowave_device_destroy(device);
-	CloseHandle(fenceHandle);
-	CloseHandle(textureHandle);
-	if (udp != INVALID_SOCKET) { closesocket(udp); WSACleanup(); }
-	return measuredFrames >= uint64_t(Fps * measureSeconds * 0.90) ? 0 : 19;
+	// The engine closed the shared texture and fence handles when it imported them.
+	closesocket(udp); WSACleanup();
+	return 0;
 }
 #endif

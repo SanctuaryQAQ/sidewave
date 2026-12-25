@@ -6,7 +6,7 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-> **0.3.** Tested from a desktop PC to a laptop, both with NVIDIA GPUs, from 1280×720 to 3840×2160 at 60 to 240 FPS.
+> **0.3.1.** Tested from a desktop PC to a laptop, both with NVIDIA GPUs, from 1280×720 to 3840×2160 at 60 to 240 FPS.
 > Other GPU vendors and drivers are still being validated.
 
 <p align="center"><img src="docs/images/app.png" width="780" alt="SideWave sender window"></p>
